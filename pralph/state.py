@@ -1235,11 +1235,15 @@ class StateManager:
         error_reason: str = "",
         error_output: str = "",
         review_pending: bool = False,
+        next_step: str = "",
     ) -> None:
         """Record a status change.
 
         ``review_pending`` tells listeners that an ``implemented`` status is
         still subject to review — see notify_review_passed().
+        ``next_step`` is what an ``implemented`` story still has to go through
+        (see set_next_step); it is written together with the status, so a run
+        that dies right after leaves it behind for the next one.
         """
         if status == StoryStatus.error:
             # A failed story always says why — this is what the viewer and the tracker show.
@@ -1266,6 +1270,9 @@ class StateManager:
             if s.id == story_id:
                 previous = s.status
                 s.status = status
+                s.metadata.pop("next_step", None)
+                if next_step:
+                    s.metadata["next_step"] = next_step
                 if status == StoryStatus.error:
                     s.metadata["error_reason"] = error_reason
                     if error_output:
@@ -1283,6 +1290,23 @@ class StateManager:
                 "error_reason": error_reason,
                 "review_pending": review_pending,
             })
+
+    def set_next_step(self, story_id: str, step: str) -> None:
+        """Note what an ``implemented`` story still has to go through, '' for nothing.
+
+        ``review`` or ``ship``: the steps that follow an implementation. The
+        note is how a run finds the stories an earlier run implemented but
+        did not get to review or ship (it died, or was stopped). It does not
+        outlive the ``implemented`` status — see _rewrite_stories().
+        """
+        stories = self.load_stories()
+        target = next((s for s in stories if s.id == story_id), None)
+        if target is None or str(target.metadata.get("next_step") or "") == step:
+            return
+        target.metadata.pop("next_step", None)
+        if step:
+            target.metadata["next_step"] = step
+        self._rewrite_stories(stories)
 
     def notify_story_problem(self, story_id: str, kind: str, reason: str) -> None:
         """Tell listeners that a story is held up by something its status does not show.
@@ -1307,6 +1331,10 @@ class StateManager:
     def _rewrite_stories(self, stories: list[Story]) -> None:
         with open(self.stories_path, "w") as f:
             for s in stories:
+                if s.status != StoryStatus.implemented:
+                    # However the status changed (here, in the tracker, in the viewer):
+                    # what was left to do after the implementation no longer applies.
+                    s.metadata.pop("next_step", None)
                 f.write(json.dumps(s.to_dict()) + "\n")
 
     def get_implemented_summary(self) -> str:

@@ -68,7 +68,7 @@ FOUNDATION_CATEGORIES = frozenset({
 })
 
 
-def _token_kwargs(cr: ClaudeResult) -> dict:
+def _token_kwargs(cr: ClaudeResult | _Usage) -> dict:
     """Extract token fields from a ClaudeResult as keyword arguments for IterationResult."""
     return {
         "input_tokens": cr.input_tokens,
@@ -76,6 +76,26 @@ def _token_kwargs(cr: ClaudeResult) -> dict:
         "cache_read_input_tokens": cr.cache_read_input_tokens,
         "cache_creation_input_tokens": cr.cache_creation_input_tokens,
     }
+
+
+@dataclass
+class _Usage:
+    """Cost and tokens of everything one iteration ran."""
+    cost_usd: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+
+    def add(self, run) -> None:
+        """``run``: a ClaudeResult, a review or compound result — or None for a step that did not run."""
+        if run is None:
+            return
+        self.cost_usd += run.cost_usd
+        self.input_tokens += run.input_tokens
+        self.output_tokens += run.output_tokens
+        self.cache_read_input_tokens += run.cache_read_input_tokens
+        self.cache_creation_input_tokens += run.cache_creation_input_tokens
 
 
 # ── session resume support ───────────────────────────────────────────
@@ -1140,6 +1160,11 @@ def _run_implement_loop(
         return PhaseState(phase="implement", completed=True, completion_reason="no_stories")
 
     system_prompt = build_guardrails_system_prompt("implement", state)
+    # What the steps after an implementation (review, ship, compound) run Claude with.
+    claude = dict(
+        model=model, system_prompt=system_prompt, verbose=verbose,
+        dangerously_skip_permissions=dangerously_skip_permissions, max_budget_usd=max_budget_usd,
+    )
 
     # Build tools list with extras
     tools = IMPLEMENT_TOOLS
@@ -1201,6 +1226,13 @@ def _run_implement_loop(
             story_queue = []  # tickets may have been re-prioritized, added or closed
         if _report_flow_changes(flow.refresh()) or flow.enabled:
             story_queue = []  # a merge frees dependents; a new pull request holds them back
+
+        # First what an earlier run left half done: implemented, but not reviewed or shipped.
+        unfinished = _unfinished_story(state)
+        if unfinished is not None:
+            story_queue = []
+            return _finish_unfinished(state, flow, unfinished, i, review=review, **claude)
+
         mode = _pick_implement_mode()
 
         # ── phase1_analyze: identify foundation stories ──
@@ -1330,7 +1362,10 @@ def _run_implement_loop(
             session_id=sid,
         )
 
+        # Saved right away: a run that dies during the review or the ship step
+        # must not come back offering to resume a session that had finished.
         _clear_session_tracking(ps)
+        state.save_phase_state(ps)
 
         if not result.success:
             if result.error in ("interrupted", "aborted"):
@@ -1360,80 +1395,35 @@ def _run_implement_loop(
         summary = parsed.get("summary", "")
 
         new_status = _reported_status(status_str, default=StoryStatus.error)
+        next_step = _next_step(flow, story, review=review) if new_status == StoryStatus.implemented else ""
         _note_pause(state, story, new_status, parsed)
         state.mark_story_status(
             story.id, new_status, summary=summary, extra=parsed,
             error_reason=_failure_reason(parsed, result.result) if new_status == StoryStatus.error else "",
             error_output=result.result if new_status == StoryStatus.error else "",
-            review_pending=review and new_status == StoryStatus.implemented,
+            review_pending=next_step == "review", next_step=next_step,
         )
         status_color = 'green' if new_status == StoryStatus.implemented else 'yellow'
         click.echo(f"  → {story.id}: {click.style(new_status.value, fg=status_color)} — {summary[:120]}")
         if new_status == StoryStatus.error:
             _report_failure(state, story.id)
 
-        total_cost = result.cost_usd
-        total_input = result.input_tokens
-        total_output = result.output_tokens
-        total_cache_read = result.cache_read_input_tokens
-        total_cache_create = result.cache_creation_input_tokens
+        usage = _Usage()
+        usage.add(result)
 
-        # Review step: run on fresh Claude instance after successful implementation
-        if new_status == StoryStatus.implemented and review:
-            review_result = _run_review(
-                state, story,
-                model=model,
-                system_prompt=system_prompt,
-                verbose=verbose,
-                dangerously_skip_permissions=dangerously_skip_permissions,
-                max_budget_usd=max_budget_usd,
-                cwd=workdir,
-            )
-            if review_result is not None:
-                total_cost += review_result.cost_usd
-                total_input += review_result.input_tokens
-                total_output += review_result.output_tokens
-                total_cache_read += review_result.cache_read_input_tokens
-                total_cache_create += review_result.cache_creation_input_tokens
-                if not review_result.approved:
-                    new_status = StoryStatus.rework
-                    state.mark_story_status(story.id, StoryStatus.rework, summary="Review rejected")
-                    story_queue.clear()  # Force refresh to pick up rework story
+        # Review on a fresh Claude instance, then the ship step: the project's own way
+        # of opening a pull request for the reviewed branch
+        if new_status == StoryStatus.implemented:
+            if not _finish_story(state, flow, story, workdir, next_step, usage, **claude):
+                new_status = StoryStatus.rework
+                story_queue.clear()  # Force refresh to pick up rework story
 
         if new_status == StoryStatus.needs_human:
             story_queue.clear()  # stories that depend on it wait
 
-        # Ship step: hand the reviewed branch to the project's own way of opening a pull request
-        if new_status == StoryStatus.implemented:
-            ship_result = _run_ship(
-                state, flow, story, workdir,
-                model=model, system_prompt=system_prompt, verbose=verbose,
-                dangerously_skip_permissions=dangerously_skip_permissions, max_budget_usd=max_budget_usd,
-            )
-            if ship_result is not None:
-                total_cost += ship_result.cost_usd
-                total_input += ship_result.input_tokens
-                total_output += ship_result.output_tokens
-                total_cache_read += ship_result.cache_read_input_tokens
-                total_cache_create += ship_result.cache_creation_input_tokens
-
         # Compound learning: capture solutions after successful implementation
         if new_status == StoryStatus.implemented and compound:
-            compound_result = _run_compound_capture(
-                state, story,
-                model=model,
-                system_prompt=system_prompt,
-                verbose=verbose,
-                dangerously_skip_permissions=dangerously_skip_permissions,
-                max_budget_usd=max_budget_usd,
-                save_global=save_global,
-                cwd=workdir,
-            )
-            total_cost += compound_result.cost_usd
-            total_input += compound_result.input_tokens
-            total_output += compound_result.output_tokens
-            total_cache_read += compound_result.cache_read_input_tokens
-            total_cache_create += compound_result.cache_creation_input_tokens
+            usage.add(_run_compound_capture(state, story, save_global=save_global, cwd=workdir, **claude))
 
         # Clean up analysis file when all its stories are done
         if new_status == StoryStatus.implemented and state.phase1_analysis_path.exists():
@@ -1449,11 +1439,8 @@ def _run_implement_loop(
             iteration=i, phase="implement", mode="implement",
             success=new_status != StoryStatus.error, impl_status=new_status.value,
             error=_failure_reason(parsed, result.result) if new_status == StoryStatus.error else "",
-            cost_usd=total_cost, story_id=story.id,
-            input_tokens=total_input,
-            output_tokens=total_output,
-            cache_read_input_tokens=total_cache_read,
-            cache_creation_input_tokens=total_cache_create,
+            cost_usd=usage.cost_usd, story_id=story.id,
+            **_token_kwargs(usage),
         )
 
     def resume_fn(session_id: str, ps: PhaseState) -> IterationResult:
@@ -1492,66 +1479,32 @@ def _run_implement_loop(
         status_str = parsed.get("status", "error")
         summary = parsed.get("summary", "")
         new_status = _reported_status(status_str, default=StoryStatus.error)
+        next_step = _next_step(flow, story, review=review) if new_status == StoryStatus.implemented else ""
         _note_pause(state, story, new_status, parsed)
         state.mark_story_status(
             story.id, new_status, summary=summary, extra=parsed,
             error_reason=_failure_reason(parsed, result.result) if new_status == StoryStatus.error else "",
             error_output=result.result if new_status == StoryStatus.error else "",
-            review_pending=review and new_status == StoryStatus.implemented,
+            review_pending=next_step == "review", next_step=next_step,
         )
         status_color = 'green' if new_status == StoryStatus.implemented else 'yellow'
         click.echo(f"  \u2192 {story.id}: {click.style(new_status.value, fg=status_color)} \u2014 {summary[:120]}")
         if new_status == StoryStatus.error:
             _report_failure(state, story.id)
 
-        total_cost = result.cost_usd
-        total_input = result.input_tokens
-        total_output = result.output_tokens
-        total_cache_read = result.cache_read_input_tokens
-        total_cache_create = result.cache_creation_input_tokens
-
-        if new_status == StoryStatus.implemented and review:
-            review_result = _run_review(
-                state, story,
-                model=model,
-                system_prompt=system_prompt,
-                verbose=verbose,
-                dangerously_skip_permissions=dangerously_skip_permissions,
-                max_budget_usd=max_budget_usd,
-                cwd=workdir,
-            )
-            if review_result is not None:
-                total_cost += review_result.cost_usd
-                total_input += review_result.input_tokens
-                total_output += review_result.output_tokens
-                total_cache_read += review_result.cache_read_input_tokens
-                total_cache_create += review_result.cache_creation_input_tokens
-                if not review_result.approved:
-                    new_status = StoryStatus.rework
-                    state.mark_story_status(story.id, StoryStatus.rework, summary="Review rejected")
+        usage = _Usage()
+        usage.add(result)
 
         if new_status == StoryStatus.implemented:
-            ship_result = _run_ship(
-                state, flow, story, workdir,
-                model=model, system_prompt=system_prompt, verbose=verbose,
-                dangerously_skip_permissions=dangerously_skip_permissions, max_budget_usd=max_budget_usd,
-            )
-            if ship_result is not None:
-                total_cost += ship_result.cost_usd
-                total_input += ship_result.input_tokens
-                total_output += ship_result.output_tokens
-                total_cache_read += ship_result.cache_read_input_tokens
-                total_cache_create += ship_result.cache_creation_input_tokens
+            if not _finish_story(state, flow, story, workdir, next_step, usage, **claude):
+                new_status = StoryStatus.rework
 
         return IterationResult(
             iteration=ps.current_iteration, phase="implement", mode="resume",
             success=new_status != StoryStatus.error, impl_status=new_status.value,
             error=_failure_reason(parsed, result.result) if new_status == StoryStatus.error else "",
-            cost_usd=total_cost, story_id=story.id,
-            input_tokens=total_input,
-            output_tokens=total_output,
-            cache_read_input_tokens=total_cache_read,
-            cache_creation_input_tokens=total_cache_create,
+            cost_usd=usage.cost_usd, story_id=story.id,
+            **_token_kwargs(usage),
         )
 
     def completion_fn(result: IterationResult, ps: PhaseState) -> bool:
@@ -1685,6 +1638,76 @@ def _report_blocked(state: StateManager, blocked: dict[str, list[str]]) -> None:
         click.echo(f"    {click.style(story_id, fg='blue')} waits for {why}")
 
 
+def _next_step(flow: ship_lib.Flow, story: Story, *, review: bool) -> str:
+    """What an implemented story still has to go through: ``review``, ``ship`` or '' (nothing)."""
+    if review:
+        return "review"
+    return "ship" if flow.ships and ship_lib.on_branch(story) else ""
+
+
+def _finish_story(
+    state: StateManager, flow: ship_lib.Flow, story: Story, workdir: Path, step: str, usage: _Usage, **claude,
+) -> bool:
+    """What follows an implementation: the review, then the ship step.
+
+    ``step`` is where to start (see _next_step). The story carries the step
+    that is still to come as ``next_step``, so that a run which dies in
+    between leaves it to the next one — see _unfinished_story(). Returns
+    False if the review sent the story back to rework.
+    """
+    if step == "review":
+        verdict = _run_review(state, story, cwd=workdir, **claude)
+        usage.add(verdict)
+        if verdict is not None and not verdict.approved:
+            state.mark_story_status(story.id, StoryStatus.rework, summary="Review rejected")
+            return False
+        step = _next_step(flow, story, review=False)
+        state.set_next_step(story.id, step)
+    if step == "ship":
+        usage.add(_run_ship(state, flow, story, workdir, **claude))
+    return True
+
+
+def _unfinished_story(state: StateManager) -> Story | None:
+    """A story that was implemented by a run which did not get to review or ship it."""
+    return next(
+        (s for s in state.load_stories()
+         if s.status == StoryStatus.implemented and s.metadata.get("next_step") in ("review", "ship")),
+        None,
+    )
+
+
+def _finish_unfinished(
+    state: StateManager, flow: ship_lib.Flow, story: Story, iteration: int, *, review: bool, **claude,
+) -> IterationResult:
+    """Review and ship a story an earlier run implemented and then left: it died, or was stopped.
+
+    Without this the story would sit there as implemented for good — on its
+    own branch that looks like waiting for a merge, with no pull request to merge.
+    """
+    step = story.metadata["next_step"]
+    if step == "review" and not review:
+        step = "ship"
+    click.echo(click.style(f"  Finishing: {story.id}", fg='yellow', bold=True) + f" — {story.title}")
+    click.echo(click.style(f"  implemented by an earlier run that stopped before the {step} step", dim=True))
+    try:
+        on_own_branch = flow.enabled and ship_lib.on_branch(story)
+        workdir = flow.prepare(story) if on_own_branch else ship_lib.story_workdir(state, story.id)
+    except ship_lib.GitError as e:
+        click.echo(click.style(f"  Cannot set up the branch for {story.id}: {e}", fg='red'))
+        return IterationResult(
+            iteration=iteration, phase="implement", mode="finish", success=False,
+            error=str(e), impl_status="workspace_error", story_id=story.id,
+        )
+    usage = _Usage()
+    approved = _finish_story(state, flow, story, workdir, step, usage, **claude)
+    return IterationResult(
+        iteration=iteration, phase="implement", mode="finish", success=True,
+        impl_status=(StoryStatus.implemented if approved else StoryStatus.rework).value,
+        cost_usd=usage.cost_usd, story_id=story.id, **_token_kwargs(usage),
+    )
+
+
 def _run_ship(
     state: StateManager,
     flow: ship_lib.Flow,
@@ -1705,6 +1728,7 @@ def _run_ship(
     (for its cost), or None if there was nothing to run.
     """
     if not flow.ships or not ship_lib.on_branch(story):
+        state.set_next_step(story.id, "")
         return None
     branch = ship_lib.git_info(story)["branch"]
     click.echo(click.style(f"  🚢 Shipping: {story.id}", fg='magenta', bold=True) + f" — {branch}")
@@ -1729,6 +1753,7 @@ def _run_ship(
         if not pr_url:
             error = "the ship step did not report a pull request"
     if error:
+        state.set_next_step(story.id, "")  # a failed ship step is tried again by hand, not by the next run
         flow.record_ship_failure(story, error)
         click.echo(click.style(f"  ⚠ Not shipped: {error[:200]}", fg='yellow'))
         click.echo(f"    {story.id} stays implemented on {branch} — try again with: pralph ship -s {story.id}")
@@ -1921,6 +1946,9 @@ def run_review(
     if result.approved:
         if story.status == StoryStatus.rework:
             state.mark_story_status(story.id, StoryStatus.implemented, summary=f"Review approved: {result.feedback}"[:200])
+        elif story.metadata.get("next_step") == "review":
+            # The review an interrupted run still owed: the next run goes on with the ship step.
+            state.set_next_step(story.id, _next_step(flow, story, review=False))
         ps.completion_reason = "review_approved"
     else:
         if story.status != StoryStatus.rework:
@@ -1966,6 +1994,10 @@ def _implement_single(
         }
 
     flow = flow or ship_lib.Flow(state)
+    claude = dict(
+        model=model, system_prompt=system_prompt, verbose=verbose,
+        dangerously_skip_permissions=dangerously_skip_permissions, max_budget_usd=max_budget_usd,
+    )
     max_rounds = max(1, max_rounds)
     for round_no in range(1, max_rounds + 1):
         if round_no > 1:
@@ -2022,33 +2054,24 @@ def _implement_single(
         status_str = parsed.get("status", "error")
         summary = parsed.get("summary", "")
         new_status = _reported_status(status_str, default=StoryStatus.implemented)
+        next_step = _next_step(flow, story, review=review) if new_status == StoryStatus.implemented else ""
         _note_pause(state, story, new_status, parsed)
         state.mark_story_status(
             story.id, new_status, summary=summary, extra=parsed,
             error_reason=_failure_reason(parsed, result.result) if new_status == StoryStatus.error else "",
             error_output=result.result if new_status == StoryStatus.error else "",
-            review_pending=review and new_status == StoryStatus.implemented,
+            review_pending=next_step == "review", next_step=next_step,
         )
         click.echo(f"  → {story.id}: {new_status.value} — {summary[:120]}")
         if new_status == StoryStatus.error:
             _report_failure(state, story.id)
 
-        if new_status != StoryStatus.implemented or not review:
+        # Review, then the ship step — or back to rework for another round.
+        if new_status != StoryStatus.implemented or _finish_story(
+            state, flow, story, workdir, next_step, _Usage(), **claude,
+        ):
             break
 
-        review_result = _run_review(
-            state, story,
-            model=model,
-            system_prompt=system_prompt,
-            verbose=verbose,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            max_budget_usd=max_budget_usd,
-            cwd=workdir,
-        )
-        if review_result is None or review_result.approved:
-            break
-
-        state.mark_story_status(story.id, StoryStatus.rework, summary="Review rejected")
         if round_no == max_rounds:
             click.echo(click.style(
                 f"  Review still rejects {story.id} after {max_rounds} "
@@ -2056,25 +2079,9 @@ def _implement_single(
             ))
             return PhaseState(phase="implement", completed=True, completion_reason="review_rejected")
 
-    if new_status == StoryStatus.implemented:
-        _run_ship(
-            state, flow, story, workdir,
-            model=model, system_prompt=system_prompt, verbose=verbose,
-            dangerously_skip_permissions=dangerously_skip_permissions, max_budget_usd=max_budget_usd,
-        )
-
     # Compound learning: capture solutions after successful implementation
     if new_status == StoryStatus.implemented and compound:
-        _run_compound_capture(
-            state, story,
-            model=model,
-            system_prompt=system_prompt,
-            verbose=verbose,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            max_budget_usd=max_budget_usd,
-            save_global=save_global,
-            cwd=workdir,
-        )
+        _run_compound_capture(state, story, save_global=save_global, cwd=workdir, **claude)
 
     _suggest_compact(state)
     return PhaseState(phase="implement", completed=True, completion_reason="single_story_done")

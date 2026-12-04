@@ -64,7 +64,7 @@ Manage stories on the fly:
 
 ### Phase 3: Implement
 
-Autonomously implements stories one at a time from the backlog. Optionally runs a review loop after each implementation. Includes crash recovery — orphaned in-progress stories reset to pending on restart.
+Autonomously implements stories one at a time from the backlog. Optionally runs a review loop after each implementation. Includes crash recovery — orphaned in-progress stories reset to pending on restart, and a story that was implemented but not yet reviewed (or shipped) gets that step first thing in the next run.
 
 A story that cannot be implemented ends in `error` and keeps the reason: pralph prints it, the [viewer](#story-viewer) shows it on the story, and with a [Linear](#linear-mode) link it is a comment on the issue. `pralph reset-errors` puts failed stories back in the queue.
 
@@ -429,7 +429,7 @@ A story then goes through these steps:
 
 1. **Branch.** pralph fetches the base branch (`base_branch`, by default the remote's default branch) and starts the story on a new branch from it. The branch is named after the Linear issue (`gitBranchName`, e.g. `com-554-guard-in-comply`), so Linear's GitHub integration links the pull request, moves the issue to In Review when it opens and to Done when it merges. Without Linear the name is built from the story (`auth-001-login-form`).
 2. **Implement and review**, in the story's directory. The implementation is told to commit to the branch and not to push.
-3. **Ship.** After an approved review pralph runs `.pralph/ship.md` — your prompt — in the story's directory. The story becomes `shipped` when the step answers with the URL of a pull request. pralph itself never pushes and never opens a pull request: without `ship.md` the story stays `implemented` on its branch, and merging is up to you.
+3. **Ship.** After an approved review pralph runs `.pralph/ship.md` — your prompt — in the story's directory. The story becomes `shipped` when the step answers with the URL of a pull request. pralph itself never pushes and never opens a pull request: without `ship.md` the story stays `implemented` on its branch, and merging is up to you. If a run dies or is stopped between the implementation and the pull request, the next `pralph implement` picks the story up where it was left — the review if it was still to come, then the ship step — before it starts anything new.
 4. **Wait for the merge.** A story is `merged` once its pull request is merged (or, without one, once its branch is in the base branch — squash merges count). Only then do the stories that depend on it start, on a base branch that contains its work. Meanwhile pralph works on stories nothing holds back.
 5. **React to the review.** When a reviewer requests changes on the pull request, the review and its comments become the story's rework feedback: it is implemented again on the same branch, reviewed, and the ship step is run again to update the pull request. A pull request that is closed without a merge skips the story, and pralph says so.
 

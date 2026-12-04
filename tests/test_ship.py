@@ -72,10 +72,16 @@ def two_stories() -> list[Story]:
     ]
 
 
+class Killed(Exception):
+    """The run died: nothing after this point happens, nothing is cleaned up."""
+
+
 class Claude:
     """run_with_retry stand-in: an implementation commits a file named after the story."""
 
     def __init__(self) -> None:
+        self.dies_in = ""                           # "review" / "ship": the run dies in that step, once
+        self.verdicts: list[bool] = []              # reviews, in order (default: approved)
         self.calls: list[tuple[str, str]] = []      # (kind, story ID)
         self.cwds: dict[tuple[str, str], Path] = {}
         self.branches: dict[tuple[str, str], str] = {}  # what was checked out there at the time
@@ -93,6 +99,9 @@ class Claude:
         self.branches[key] = sh(self.cwds[key], "git", "branch", "--show-current")
         self.prompts[key] = prompt
         self.kwargs[key] = kwargs
+        if kind == self.dies_in:
+            self.dies_in = ""
+            raise Killed(kind)
 
     def __call__(self, prompt: str, **kwargs) -> ClaudeResult:
         cwd = Path(kwargs["project_dir"])
@@ -105,7 +114,8 @@ class Claude:
         if "# Code Review Mode" in prompt:
             title = re.search(r"\*\*Title:\*\* (.+)", prompt).group(1)
             self._note("review", self.titles[title], prompt, kwargs)
-            return ClaudeResult(success=True, result='{"approved": true, "feedback": "ok", "issues": []}')
+            approved = self.verdicts.pop(0) if self.verdicts else True
+            return ClaudeResult(success=True, result=json.dumps({"approved": approved, "feedback": "ok", "issues": []}))
         story_id = re.search(r'"id": "([A-Z]+-\d+)"', prompt).group(1)
         self.titles[re.search(r"\*\*Title:\*\* (.+)", prompt).group(1)] = story_id
         self._note("implement", story_id, prompt, kwargs)
@@ -408,6 +418,10 @@ def test_ship_step_that_opens_nothing_leaves_the_story_implemented(repo, github)
     assert story(state, "DB-001").metadata["git"]["ship_error_at"]
     assert ("implement", "API-001") not in claude.calls and ps.completion_reason == "waiting"
 
+    # The next run leaves it at that: a ship step that failed is tried again by hand.
+    run(state, claude)
+    assert claude.calls.count(("ship", "DB-001")) == 1 and "next_step" not in story(state, "DB-001").metadata
+
     # `pralph ship` tries again.
     claude.ship_answer = "Done: https://github.com/acme/shop/pull/7."
     with patch("pralph.loop.run_with_retry", side_effect=claude):
@@ -415,6 +429,99 @@ def test_ship_step_that_opens_nothing_leaves_the_story_implemented(repo, github)
     info = story(state, "DB-001").metadata["git"]
     assert info["pr_url"] == "https://github.com/acme/shop/pull/7"
     assert "ship_error" not in info and "ship_error_at" not in info
+
+
+
+def test_run_that_dies_in_the_review_is_finished_by_the_next_one(repo, github) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    with_ship_step(state)
+    claude = Claude()
+    claude.dies_in = "review"
+    with pytest.raises(Killed):
+        run(state, claude)
+    left = story(state, "DB-001")
+    assert left.status == StoryStatus.implemented and left.metadata["next_step"] == "review"
+    assert state.load_phase_state("implement").active_session_id == "", "the implementation's session had ended"
+
+    ps = run(state, claude)
+    assert claude.calls == [("implement", "DB-001"), ("review", "DB-001"), ("review", "DB-001"), ("ship", "DB-001")]
+    assert claude.branches[("ship", "DB-001")] == "db-001-schema"
+    done = story(state, "DB-001")
+    assert done.status == StoryStatus.shipped and "next_step" not in done.metadata
+    assert done.metadata["git"]["pr_url"] == "https://github.com/acme/shop/pull/1"
+    assert ps.completion_reason == "waiting"
+
+
+def test_run_that_dies_in_the_ship_step_ships_without_a_second_review(repo, github) -> None:
+    state = make_state(repo, two_stories()[:1])  # branches in the checkout itself
+    with_ship_step(state)
+    claude = Claude()
+    claude.dies_in = "ship"
+    with pytest.raises(Killed):
+        run(state, claude)
+    assert story(state, "DB-001").metadata["next_step"] == "ship"
+    assert sh(repo, "git", "branch", "--show-current") == "main"
+
+    run(state, claude)
+    assert claude.calls == [("implement", "DB-001"), ("review", "DB-001"), ("ship", "DB-001"), ("ship", "DB-001")]
+    assert claude.branches[("ship", "DB-001")] == "db-001-schema"
+    assert status(state, "DB-001") == StoryStatus.shipped
+
+
+def test_review_that_was_still_owed_can_send_the_story_back(repo) -> None:
+    state = make_state(repo, two_stories()[:1])  # no branches: a plain checkout owes the review too
+    claude = Claude()
+    claude.dies_in = "review"
+    with pytest.raises(Killed):
+        run(state, claude)
+
+    claude.verdicts = [False]
+    ps = run(state, claude)
+    assert claude.calls == [("implement", "DB-001"), ("review", "DB-001"), ("review", "DB-001"),
+                            ("implement", "DB-001"), ("review", "DB-001")]
+    done = story(state, "DB-001")
+    assert done.status == StoryStatus.implemented and "next_step" not in done.metadata
+    assert ps.completion_reason == "all_stories_done"
+
+
+def test_owed_review_is_skipped_by_a_run_without_reviews(repo, github) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    with_ship_step(state)
+    claude = Claude()
+    claude.dies_in = "review"
+    with pytest.raises(Killed):
+        run(state, claude)
+    run(state, claude, review=False)
+    assert claude.calls[2:] == [("ship", "DB-001")] and status(state, "DB-001") == StoryStatus.shipped
+
+
+def test_review_by_hand_settles_the_owed_review(repo, github) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    with_ship_step(state)
+    claude = Claude()
+    claude.dies_in = "review"
+    with pytest.raises(Killed):
+        run(state, claude)
+    with patch("pralph.loop.run_with_retry", side_effect=claude):
+        assert run_review(state, story_id="DB-001").completion_reason == "review_approved"
+    assert story(state, "DB-001").metadata["next_step"] == "ship"
+    run(state, claude)
+    assert claude.calls[3:] == [("ship", "DB-001")] and status(state, "DB-001") == StoryStatus.shipped
+
+
+def test_what_was_owed_does_not_outlive_the_implemented_status(repo) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    state.mark_story_status("DB-001", StoryStatus.implemented, next_step="ship")
+    assert story(state, "DB-001").metadata["next_step"] == "ship"
+
+    stories = state.load_stories()
+    stories[0].status = StoryStatus.skipped  # as a pull from the tracker or an edit in the viewer does
+    state.replace_stories(stories)
+    assert "next_step" not in story(state, "DB-001").metadata
+
+    state.mark_story_status("DB-001", StoryStatus.implemented, next_step="review")
+    state.mark_story_status("DB-001", StoryStatus.implemented)
+    assert "next_step" not in story(state, "DB-001").metadata
 
 
 def test_pull_request_found_by_branch_when_the_step_does_not_print_it(repo, github) -> None:
