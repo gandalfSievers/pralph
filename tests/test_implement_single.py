@@ -37,15 +37,18 @@ def state(tmp_path) -> StateManager:
 class FakeClaude:
     """run_with_retry stand-in that rejects the first ``rejections`` reviews."""
 
-    def __init__(self, rejections: int = 0, review_error: bool = False) -> None:
+    def __init__(self, rejections: int = 0, review_error: bool = False, review_aborted: bool = False) -> None:
         self.rejections = rejections
         self.review_error = review_error
+        self.review_aborted = review_aborted  # the person aborts the review from the interrupt menu
         self.calls: list[str] = []          # "implement" / "review" / "compound"
         self.implement_prompts: list[str] = []
 
     def __call__(self, prompt: str, **kwargs) -> ClaudeResult:
         if "# Code Review Mode" in prompt:
             self.calls.append("review")
+            if self.review_aborted:
+                return ClaudeResult(success=False, error="aborted", interrupted=True)
             if self.review_error:
                 return ClaudeResult(success=False, error="reviewer crashed")
             if self.rejections > 0:
@@ -127,6 +130,26 @@ def test_without_review_there_is_one_round(state) -> None:
     assert ps.completion_reason == "single_story_done"
 
 
+def test_aborted_review_is_no_approval(state) -> None:
+    claude = FakeClaude(review_aborted=True)
+    ps = run_single(state, claude, compound=True)
+    assert claude.calls == ["implement", "review"], "no rework round, and nothing to learn from yet"
+    assert ps.completion_reason == "user_aborted"
+    story = next(s for s in state.load_stories() if s.id == "API-001")
+    assert story.status == StoryStatus.implemented and story.metadata["next_step"] == "review"
+
+
+def test_aborted_review_stops_the_backlog_run(state, capsys) -> None:
+    claude = FakeClaude(review_aborted=True)
+    with patch("pralph.loop.run_with_retry", side_effect=claude):
+        ps = run_implement_loop(state, cooldown=0, phase1=False, compound=True)
+    assert claude.calls == ["implement", "review"], "no compound learning and no next story"
+    assert ps.completion_reason == "user_aborted"
+    assert status_of(state, "API-002") == StoryStatus.pending
+    out = capsys.readouterr().out
+    assert "Review aborted" in out and "Auto-approving" not in out
+
+
 def test_review_error_does_not_trigger_rework(state) -> None:
     claude = FakeClaude(review_error=True)
     ps = run_single(state, claude)
@@ -181,6 +204,13 @@ def test_review_error_is_reported_not_approved(state) -> None:
     state.mark_story_status("API-001", StoryStatus.rework)
     result = run_review_cli(state, FakeClaude(review_error=True))
     assert result.exit_code == 1 and "Auto-approving" not in result.output
+    assert status_of(state) == StoryStatus.rework
+
+
+def test_review_aborted_by_hand_is_reported_not_approved(state) -> None:
+    state.mark_story_status("API-001", StoryStatus.rework)
+    result = run_review_cli(state, FakeClaude(review_aborted=True))
+    assert result.exit_code == 1 and "Review aborted" in result.output
     assert status_of(state) == StoryStatus.rework
 
 

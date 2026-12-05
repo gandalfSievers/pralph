@@ -171,6 +171,12 @@ def _run_loop(
                 state.log_iteration(result)
                 ps.total_cost_usd += result.cost_usd
                 _clear_session_tracking(ps)
+                if result.error == "aborted":
+                    ps.completed = True
+                    ps.completion_reason = "user_aborted"
+                    state.save_phase_state(ps)
+                    click.echo(click.style(f"\n  Phase '{phase}' aborted by user", fg='yellow'))
+                    return ps
                 if result.success:
                     ps.consecutive_errors = 0
                 if completion_fn(result, ps):
@@ -1413,16 +1419,19 @@ def _run_implement_loop(
 
         # Review on a fresh Claude instance, then the ship step: the project's own way
         # of opening a pull request for the reviewed branch
+        aborted = False
         if new_status == StoryStatus.implemented:
-            if not _finish_story(state, flow, story, workdir, next_step, usage, **claude):
+            outcome = _finish_story(state, flow, story, workdir, next_step, usage, **claude)
+            if outcome == "rework":
                 new_status = StoryStatus.rework
                 story_queue.clear()  # Force refresh to pick up rework story
+            aborted = outcome == "aborted"
 
         if new_status == StoryStatus.needs_human:
             story_queue.clear()  # stories that depend on it wait
 
         # Compound learning: capture solutions after successful implementation
-        if new_status == StoryStatus.implemented and compound:
+        if new_status == StoryStatus.implemented and compound and not aborted:
             usage.add(_run_compound_capture(state, story, save_global=save_global, cwd=workdir, **claude))
 
         # Clean up analysis file when all its stories are done
@@ -1435,10 +1444,11 @@ def _run_implement_loop(
                 story_queue.clear()
                 click.echo(click.style("  Phase 1 analysis complete — switching to normal ordering", fg='green'))
 
+        error = _failure_reason(parsed, result.result) if new_status == StoryStatus.error else ""
         return IterationResult(
             iteration=i, phase="implement", mode="implement",
             success=new_status != StoryStatus.error, impl_status=new_status.value,
-            error=_failure_reason(parsed, result.result) if new_status == StoryStatus.error else "",
+            error="aborted" if aborted else error,  # "aborted" stops the loop
             cost_usd=usage.cost_usd, story_id=story.id,
             **_token_kwargs(usage),
         )
@@ -1495,14 +1505,18 @@ def _run_implement_loop(
         usage = _Usage()
         usage.add(result)
 
+        aborted = False
         if new_status == StoryStatus.implemented:
-            if not _finish_story(state, flow, story, workdir, next_step, usage, **claude):
+            outcome = _finish_story(state, flow, story, workdir, next_step, usage, **claude)
+            if outcome == "rework":
                 new_status = StoryStatus.rework
+            aborted = outcome == "aborted"
 
+        error = _failure_reason(parsed, result.result) if new_status == StoryStatus.error else ""
         return IterationResult(
             iteration=ps.current_iteration, phase="implement", mode="resume",
             success=new_status != StoryStatus.error, impl_status=new_status.value,
-            error=_failure_reason(parsed, result.result) if new_status == StoryStatus.error else "",
+            error="aborted" if aborted else error,  # "aborted" stops the loop
             cost_usd=usage.cost_usd, story_id=story.id,
             **_token_kwargs(usage),
         )
@@ -1647,25 +1661,34 @@ def _next_step(flow: ship_lib.Flow, story: Story, *, review: bool) -> str:
 
 def _finish_story(
     state: StateManager, flow: ship_lib.Flow, story: Story, workdir: Path, step: str, usage: _Usage, **claude,
-) -> bool:
+) -> str:
     """What follows an implementation: the review, then the ship step.
 
     ``step`` is where to start (see _next_step). The story carries the step
     that is still to come as ``next_step``, so that a run which dies in
-    between leaves it to the next one — see _unfinished_story(). Returns
-    False if the review sent the story back to rework.
+    between leaves it to the next one — see _unfinished_story().
+
+    Returns '' when the story is through, ``rework`` if the review sent it
+    back, and ``aborted`` if the person aborted the review from the interrupt
+    menu. An aborted review is no verdict: the story still owes its review,
+    exactly as after a run that died in it, and nothing that follows a review
+    (the ship step, compound learning, the next story) may happen.
     """
     if step == "review":
         verdict = _run_review(state, story, cwd=workdir, **claude)
         usage.add(verdict)
+        if verdict is not None and verdict.aborted:
+            click.echo(f"    {story.id} stays implemented and still owes its review — "
+                       f"the next 'pralph implement' starts with it, or run: pralph review -s {story.id}")
+            return "aborted"
         if verdict is not None and not verdict.approved:
             state.mark_story_status(story.id, StoryStatus.rework, summary="Review rejected")
-            return False
+            return "rework"
         step = _next_step(flow, story, review=False)
         state.set_next_step(story.id, step)
     if step == "ship":
         usage.add(_run_ship(state, flow, story, workdir, **claude))
-    return True
+    return ""
 
 
 def _unfinished_story(state: StateManager) -> Story | None:
@@ -1689,7 +1712,7 @@ def _finish_unfinished(
     if step == "review" and not review:
         step = "ship"
     click.echo(click.style(f"  Finishing: {story.id}", fg='yellow', bold=True) + f" — {story.title}")
-    click.echo(click.style(f"  implemented by an earlier run that stopped before the {step} step", dim=True))
+    click.echo(click.style(f"  implemented earlier, but the {step} step was not finished", dim=True))
     try:
         on_own_branch = flow.enabled and ship_lib.on_branch(story)
         workdir = flow.prepare(story) if on_own_branch else ship_lib.story_workdir(state, story.id)
@@ -1700,10 +1723,11 @@ def _finish_unfinished(
             error=str(e), impl_status="workspace_error", story_id=story.id,
         )
     usage = _Usage()
-    approved = _finish_story(state, flow, story, workdir, step, usage, **claude)
+    outcome = _finish_story(state, flow, story, workdir, step, usage, **claude)
     return IterationResult(
         iteration=iteration, phase="implement", mode="finish", success=True,
-        impl_status=(StoryStatus.implemented if approved else StoryStatus.rework).value,
+        impl_status=(StoryStatus.rework if outcome == "rework" else StoryStatus.implemented).value,
+        error="aborted" if outcome == "aborted" else "",  # "aborted" stops the loop
         cost_usd=usage.cost_usd, story_id=story.id, **_token_kwargs(usage),
     )
 
@@ -1817,6 +1841,7 @@ class _ReviewResult:
     output_tokens: int = 0
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
+    aborted: bool = False  # the person aborted the review: there is no verdict, ``approved`` says nothing
 
 
 def _run_review(
@@ -1836,6 +1861,10 @@ def _run_review(
     Inside the implementation loop a reviewer that fails must not hold the
     story back, so the story counts as approved (``approve_on_error``). A
     review that was asked for by itself reports the failure instead.
+
+    A review the person aborted from the interrupt menu is not a reviewer
+    that failed. It is never an approval: the result says ``aborted`` and
+    nobody is told that the story passed.
     """
     click.echo(click.style(f"  🔍 Reviewing: {story.id}", fg='magenta', bold=True))
 
@@ -1851,6 +1880,13 @@ def _run_review(
         verbose=verbose,
         project_dir=str(cwd or state.project_dir),
     )
+
+    if result.error == "aborted":
+        click.echo(click.style("  ⏹ Review aborted", fg='yellow', bold=True) + f" — no verdict for {story.id}")
+        return _ReviewResult(
+            approved=False, feedback="", issues=[], aborted=True,
+            cost_usd=result.cost_usd, **_token_kwargs(result),
+        )
 
     if not result.success:
         click.echo(click.style(f"  ⚠ Review failed (error): {result.error[:120]}", fg='yellow'))
@@ -1941,6 +1977,10 @@ def run_review(
         flow.restore()
     if result is None:
         return PhaseState(phase="review", completed=True, completion_reason="review_error")
+    if result.aborted:
+        # No verdict: the story keeps its status, and a review it owed stays owed.
+        return PhaseState(phase="review", completed=True, completion_reason="user_aborted",
+                          total_cost_usd=result.cost_usd)
 
     ps = PhaseState(phase="review", completed=True, total_cost_usd=result.cost_usd)
     if result.approved:
@@ -2067,9 +2107,12 @@ def _implement_single(
             _report_failure(state, story.id)
 
         # Review, then the ship step — or back to rework for another round.
-        if new_status != StoryStatus.implemented or _finish_story(
-            state, flow, story, workdir, next_step, _Usage(), **claude,
-        ):
+        if new_status != StoryStatus.implemented:
+            break
+        outcome = _finish_story(state, flow, story, workdir, next_step, _Usage(), **claude)
+        if outcome == "aborted":
+            return PhaseState(phase="implement", completed=True, completion_reason="user_aborted")
+        if outcome != "rework":
             break
 
         if round_no == max_rounds:

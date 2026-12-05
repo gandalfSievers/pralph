@@ -81,6 +81,7 @@ class Claude:
 
     def __init__(self) -> None:
         self.dies_in = ""                           # "review" / "ship": the run dies in that step, once
+        self.aborts_review = False                  # the person aborts the next review from the interrupt menu
         self.verdicts: list[bool] = []              # reviews, in order (default: approved)
         self.calls: list[tuple[str, str]] = []      # (kind, story ID)
         self.cwds: dict[tuple[str, str], Path] = {}
@@ -114,6 +115,9 @@ class Claude:
         if "# Code Review Mode" in prompt:
             title = re.search(r"\*\*Title:\*\* (.+)", prompt).group(1)
             self._note("review", self.titles[title], prompt, kwargs)
+            if self.aborts_review:
+                self.aborts_review = False
+                return ClaudeResult(success=False, error="aborted", interrupted=True)
             approved = self.verdicts.pop(0) if self.verdicts else True
             return ClaudeResult(success=True, result=json.dumps({"approved": approved, "feedback": "ok", "issues": []}))
         story_id = re.search(r'"id": "([A-Z]+-\d+)"', prompt).group(1)
@@ -507,6 +511,60 @@ def test_review_by_hand_settles_the_owed_review(repo, github) -> None:
     assert story(state, "DB-001").metadata["next_step"] == "ship"
     run(state, claude)
     assert claude.calls[3:] == [("ship", "DB-001")] and status(state, "DB-001") == StoryStatus.shipped
+
+
+def test_aborted_review_is_no_approval_and_stops_the_run(repo, github) -> None:
+    state = make_state(repo, two_stories(), worktree_dir="../trees")
+    with_ship_step(state)
+    passed: list[str] = []
+    state.add_story_listener(lambda event, story, info: passed.append(story.id) if event == "reviewed" else None)
+    claude = Claude()
+    claude.aborts_review = True
+    ps = run(state, claude)
+
+    assert claude.calls == [("implement", "DB-001"), ("review", "DB-001")], "no ship step, no next story"
+    assert ps.completion_reason == "user_aborted"
+    left = story(state, "DB-001")
+    assert left.status == StoryStatus.implemented and left.metadata["next_step"] == "review"
+    assert "pr_url" not in left.metadata["git"] and passed == []
+    assert status(state, "API-001") == StoryStatus.pending
+
+    ps = run(state, claude)  # the next run starts with the review that is owed
+    assert claude.calls[2:] == [("review", "DB-001"), ("ship", "DB-001")]
+    assert status(state, "DB-001") == StoryStatus.shipped and passed == ["DB-001"]
+    assert ps.completion_reason == "waiting"
+
+
+def test_aborting_the_owed_review_leaves_it_owed(repo) -> None:
+    state = make_state(repo, two_stories())
+    claude = Claude()
+    claude.dies_in = "review"
+    with pytest.raises(Killed):
+        run(state, claude)
+
+    claude.aborts_review = True
+    ps = run(state, claude)
+    assert claude.calls == [("implement", "DB-001"), ("review", "DB-001"), ("review", "DB-001")]
+    assert ps.completion_reason == "user_aborted"
+    assert story(state, "DB-001").metadata["next_step"] == "review"
+
+    claude.verdicts = [False]
+    run(state, claude, max_iterations=1)
+    assert status(state, "DB-001") == StoryStatus.rework, "the review that finally ran still decides"
+
+
+def test_aborted_review_by_hand_changes_nothing(repo) -> None:
+    state = make_state(repo, two_stories()[:1])
+    claude = Claude()
+    claude.dies_in = "review"
+    with pytest.raises(Killed):
+        run(state, claude)
+
+    claude.aborts_review = True
+    with patch("pralph.loop.run_with_retry", side_effect=claude):
+        assert run_review(state, story_id="DB-001").completion_reason == "user_aborted"
+    left = story(state, "DB-001")
+    assert left.status == StoryStatus.implemented and left.metadata["next_step"] == "review"
 
 
 def test_what_was_owed_does_not_outlive_the_implemented_status(repo) -> None:
