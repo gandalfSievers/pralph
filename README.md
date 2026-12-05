@@ -68,6 +68,8 @@ Autonomously implements stories one at a time from the backlog. Optionally runs 
 
 A story that cannot be implemented ends in `error` and keeps the reason: pralph prints it, the [viewer](#story-viewer) shows it on the story, and with a [Linear](#linear-mode) link it is a comment on the issue. `pralph reset-errors` puts failed stories back in the queue.
 
+The loop decides what to work on when it starts and keeps that queue in memory. To have a running loop notice stories that were added or re-prioritized meanwhile, press ESC and choose **Reload stories**, or send it `SIGHUP` (`kill -HUP <pid>`): the session that is running goes on, and the backlog is read again before the next story. (Closing the terminal still ends pralph.)
+
 Aborting from the ESC menu while a story is being reviewed is not a verdict. The story stays `implemented` and still owes its review: nothing is shipped, and the next run starts with that review.
 
 `pralph review --story-id AUTH-001` runs the reviewer by itself on a story that is already implemented — after changing `.pralph/review-prompt.md`, or after fixing something by hand. A rejection puts the story into rework, and `pralph implement --story-id AUTH-001` continues from the feedback.

@@ -54,10 +54,12 @@ from pralph.runner import (
     ClaudeResult,
     _stdin_from_tty,
     clear_loop_context,
+    consume_reload_request,
     consume_truncate_request,
     resume_interactive,
     run_with_retry,
     set_loop_context,
+    story_reload_requests,
 )
 from pralph.state import StateManager
 
@@ -1225,6 +1227,9 @@ def _run_implement_loop(
 
     def iteration_fn(i: int, ps: PhaseState) -> IterationResult:
         nonlocal story_queue, tracker_fresh, announced
+        if consume_reload_request():
+            story_queue = []  # asked for from the interrupt menu or by SIGHUP: stories were added or re-prioritized
+            click.echo(click.style("  ↻ Reading the stories again", fg='cyan'))
         if tracker is not None:
             if not tracker_fresh:
                 _sync_tracker(tracker)
@@ -1534,7 +1539,8 @@ def _run_implement_loop(
             return True
         return False
 
-    return _run_loop("implement", state, max_iterations, cooldown, iteration_fn, completion_fn, resume_fn, verbose, dangerously_skip_permissions)
+    with story_reload_requests():
+        return _run_loop("implement", state, max_iterations, cooldown, iteration_fn, completion_fn, resume_fn, verbose, dangerously_skip_permissions)
 
 
 def _sync_tracker(tracker, *, push_missing: bool = False) -> None:

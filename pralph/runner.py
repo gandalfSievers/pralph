@@ -175,6 +175,104 @@ def get_loop_context() -> dict:
     return dict(_loop_context)
 
 
+# ── Loop control: read the stories again ──────────────────────────────
+#
+# The implement loop keeps the stories it is going to work on in memory, so a
+# story that is added or re-prioritized while it runs is only seen once that
+# queue is used up. Asking for a reload makes the loop read the backlog again
+# before it picks the next story. There are two ways to ask: the ESC interrupt
+# menu, and SIGHUP (``kill -HUP <pid>``) for whatever edited the stories from
+# outside. Like the truncate request above this is a module-level flag, so the
+# menu (called from inside run_claude) reaches the loop.
+
+_reload_stories = threading.Event()
+_reload_offered = False
+
+
+def request_reload_stories() -> None:
+    _reload_stories.set()
+
+
+def consume_reload_request() -> bool:
+    """Return True (and clear) if the stories are to be read again."""
+    if _reload_stories.is_set():
+        _reload_stories.clear()
+        return True
+    return False
+
+
+def is_reload_requested() -> bool:
+    return _reload_stories.is_set()
+
+
+def _terminal_alive() -> bool:
+    """Is there a controlling terminal, and is it still connected?
+
+    After a hangup /dev/tty cannot be opened any more (Linux) or can be opened
+    but not written to (macOS: EIO, even for nothing), so an empty write tells.
+    """
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        os.write(fd, b"")
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+@contextmanager
+def story_reload_requests():
+    """For as long as a loop with a story queue runs: take requests to read the stories again.
+
+    The interrupt menu offers "Reload stories", and SIGHUP asks for the same.
+    The loop picks the request up with consume_reload_request().
+
+    SIGHUP is also what a process gets when its terminal goes away, and that
+    must still end pralph: a run that started with a terminal and has lost it
+    by the time the signal arrives is handed back to the previous handling of
+    the signal. A run without a terminal (cron, CI, nohup from a script) can
+    only be asked by signal, so there SIGHUP always means reload.
+    """
+    global _reload_offered
+    _reload_stories.clear()
+    _reload_offered = True
+
+    installed = False
+    previous = None
+    if hasattr(signal, "SIGHUP") and threading.current_thread() is threading.main_thread():
+        had_tty = _terminal_alive()
+
+        def restore() -> None:
+            signal.signal(signal.SIGHUP, previous if previous is not None else signal.SIG_DFL)
+
+        def on_sighup(signum, frame) -> None:
+            if had_tty and not _terminal_alive():
+                restore()
+                os.kill(os.getpid(), signal.SIGHUP)
+                return
+            _reload_stories.set()
+            # No lock and no click here: the handler runs in the main thread,
+            # possibly in the middle of a print that holds the timer lock.
+            try:
+                os.write(2, "\r\033[K  ↻ SIGHUP — the stories are read again before the next story\n".encode())
+            except OSError:
+                pass
+
+        previous = signal.signal(signal.SIGHUP, on_sighup)
+        installed = True
+    try:
+        yield
+    finally:
+        _reload_offered = False
+        _reload_stories.clear()
+        if installed:
+            restore()
+
+
 @contextmanager
 def _stdin_from_tty():
     """Temporarily point ``sys.stdin`` at /dev/tty when stdin isn't a TTY.
@@ -591,6 +689,8 @@ def _handle_interrupt(
 
     ctx = get_loop_context()
     truncate_pending = is_truncate_requested()
+    reload_offered = _reload_offered
+    choices = ["1", "2", "3", "4", "5", "6"] + (["7"] if reload_offered else [])
 
     with _stdin_from_tty():
         click.echo()
@@ -609,6 +709,11 @@ def _handle_interrupt(
                 "  ⓘ Pending: this is the last iteration (max-iterations truncated)",
                 fg="cyan",
             ))
+        if reload_offered and is_reload_requested():
+            click.echo(click.style(
+                "  ⓘ Pending: the stories are read again before the next story",
+                fg="cyan",
+            ))
         click.echo()
         click.echo("  [1] Continue  — resume where it left off")
         click.echo("  [2] Take over — open interactive session")
@@ -620,15 +725,23 @@ def _handle_interrupt(
         click.echo("  [5] Abort     — stop the loop now")
         click.echo()
         click.echo(f"  [6] Toggle verbose ({verbose_label})")
+        if reload_offered:
+            click.echo("  [7] Reload stories — read the backlog again before the next story")
         click.echo()
         choice = click.prompt(
-            "  Choice", type=click.Choice(["1", "2", "3", "4", "5", "6"]), default="1",
+            "  Choice", type=click.Choice(choices), default="1",
         )
 
     if choice == "6":
         verbose = not verbose
         state = "on" if verbose else "off"
         click.echo(click.style(f"  Verbose {state}", fg="cyan"))
+        return "continue", verbose
+    elif choice == "7":
+        request_reload_stories()
+        click.echo(click.style(
+            "  The stories are read again before the next story", fg="cyan",
+        ))
         return "continue", verbose
     elif choice == "1":
         return "continue", verbose
