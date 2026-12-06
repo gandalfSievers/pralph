@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from pralph.models import Story
 
@@ -84,6 +84,53 @@ def extract_json_from_text(text: str) -> Any | None:
                     except json.JSONDecodeError:
                         break
 
+    return None
+
+
+def find_last_json_object(text: str, accept: Callable[[dict], bool]) -> dict | None:
+    """The last JSON object in ``text`` that ``accept`` takes, searching backwards.
+
+    A session's structured answer is the last thing of its kind in what it
+    wrote, whatever comes before it (prose, code blocks, a quoted example of
+    the format) and whatever comes after it. So every ``{`` is tried, from
+    the end of the text to its start. Code fences are not relied on: the
+    answer is found inside one, without one, and when its own strings contain
+    fences. Of two objects that fit, one inside the other, the outer one is
+    the answer.
+    """
+    decoder = json.JSONDecoder()
+    found: tuple[int, dict] | None = None  # where the object ends, and the object
+    pos = len(text)
+    while True:
+        pos = text.rfind("{", 0, pos)
+        if pos < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(obj, dict) or not accept(obj):
+            continue
+        if found is not None and end < found[0]:
+            break  # an earlier object of its own: what was found is the last one
+        found = (end, obj)  # the first find, or the object around it
+    return found[1] if found is not None else None
+
+
+def find_answer(text: str, earlier: Sequence[str], accept: Callable[[dict], bool]) -> dict | None:
+    """A session's structured answer: the last JSON object that ``accept`` takes.
+
+    ``text`` is the session's final message and ``earlier`` its messages in
+    order (the final one may be among them). Normally the answer is in the
+    final message. But a session can go on after it has answered — a
+    background task finishes late and it replies to that notification — and
+    then the final message is a remark and the answer is in a message before
+    it. So the messages are searched backwards as well.
+    """
+    for message in (text, *reversed(earlier)):
+        data = find_last_json_object(message or "", accept)
+        if data is not None:
+            return data
     return None
 
 
@@ -189,10 +236,14 @@ def parse_stories_output(text: str) -> tuple[list[Story], bool]:
     return stories, is_complete
 
 
-def parse_implement_output(text: str) -> dict[str, Any]:
-    """Parse implementation phase output — extract status JSON."""
-    data = extract_json_from_text(text)
-    if isinstance(data, dict) and "status" in data:
+def parse_implement_output(text: str, earlier: Sequence[str] = ()) -> dict[str, Any]:
+    """Parse implementation phase output — extract status JSON.
+
+    ``earlier``: the session's messages, see find_answer(). A status JSON
+    anywhere in the session counts for more than the loose markers below.
+    """
+    data = find_answer(text, earlier, lambda d: "status" in d)
+    if data is not None:
         return data
 
     # Fallback: look for STATUS: markers
@@ -201,22 +252,25 @@ def parse_implement_output(text: str) -> dict[str, Any]:
         return {"status": status_match.group(1).lower(), "summary": text[:200]}
 
     # Check for completed_stories (phase1 output)
+    data = extract_json_from_text(text)
     if isinstance(data, dict) and "completed_stories" in data:
         return {"status": "implemented", **data}
 
     return {"status": "error", "reason": "Could not parse implementation output"}
 
 
-def parse_compound_output(text: str) -> dict[str, Any]:
+def parse_compound_output(text: str, earlier: Sequence[str] = ()) -> dict[str, Any]:
     """Parse compound capture output — extract captured, reason, solutions.
+
+    ``earlier``: the session's messages, see find_answer().
 
     Returns dict with:
       - captured (bool)
       - reason (str)
       - solutions (list of dicts)
     """
-    data = extract_json_from_text(text)
-    if isinstance(data, dict) and "captured" in data:
+    data = find_answer(text, earlier, lambda d: "captured" in d)
+    if data is not None:
         return {
             "captured": bool(data["captured"]),
             "reason": data.get("reason", ""),
@@ -231,16 +285,19 @@ def parse_compound_output(text: str) -> dict[str, Any]:
     }
 
 
-def parse_review_output(text: str) -> dict[str, Any]:
+def parse_review_output(text: str, earlier: Sequence[str] = ()) -> dict[str, Any]:
     """Parse review output — extract approved, feedback, issues.
+
+    ``earlier``: the session's messages, see find_answer(). A verdict JSON
+    anywhere in the session counts for more than the loose marker below.
 
     Returns dict with:
       - approved (bool)
       - feedback (str)
       - issues (list of dicts with severity/description)
     """
-    data = extract_json_from_text(text)
-    if isinstance(data, dict) and "approved" in data:
+    data = find_answer(text, earlier, lambda d: "approved" in d)
+    if data is not None:
         return {
             "approved": bool(data["approved"]),
             "feedback": data.get("feedback", ""),

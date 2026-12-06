@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 try:
     import termios
@@ -36,6 +36,9 @@ class ClaudeResult:
     output_tokens: int = 0
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
+    # Everything the session wrote, message by message. ``result`` is only its
+    # final message, and that is not always the answer: see parser.find_answer().
+    messages: list[str] = field(default_factory=list)
 
 
 _CONTEXT_OVERFLOW_MARKERS = (
@@ -588,6 +591,7 @@ def run_claude(
     # that appeared in earlier assistant turns (e.g. before a tool call).
     if not result.result and all_assistant_text:
         result.result = "\n\n".join(all_assistant_text)
+    result.messages = all_assistant_text
     return result
 
 

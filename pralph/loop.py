@@ -1401,7 +1401,7 @@ def _run_implement_loop(
                 **_token_kwargs(result),
             )
 
-        parsed = parse_implement_output(result.result)
+        parsed = parse_implement_output(result.result, result.messages)
         status_str = parsed.get("status", "error")
         summary = parsed.get("summary", "")
 
@@ -1490,7 +1490,7 @@ def _run_implement_loop(
                 **_token_kwargs(result),
             )
 
-        parsed = parse_implement_output(result.result)
+        parsed = parse_implement_output(result.result, result.messages)
         status_str = parsed.get("status", "error")
         summary = parsed.get("summary", "")
         new_status = _reported_status(status_str, default=StoryStatus.error)
@@ -1901,7 +1901,7 @@ def _run_review(
             state.notify_review_passed(story.id, error=result.error or "unknown error")
         return None
 
-    parsed = parse_review_output(result.result)
+    parsed = parse_review_output(result.result, result.messages)
     approved = parsed["approved"]
     feedback = parsed["feedback"]
     issues = parsed.get("issues", [])
@@ -2096,7 +2096,7 @@ def _implement_single(
             click.echo(f"  Error: {result.error[:200]}")
             return PhaseState(phase="implement", completed=True, completion_reason="error")
 
-        parsed = parse_implement_output(result.result)
+        parsed = parse_implement_output(result.result, result.messages)
         status_str = parsed.get("status", "error")
         summary = parsed.get("summary", "")
         new_status = _reported_status(status_str, default=StoryStatus.implemented)
@@ -2187,7 +2187,7 @@ def _run_compound_capture(
         click.echo(click.style(f"  Compound capture failed: {result.error[:120]}", fg='yellow'))
         return _CompoundResult(cost_usd=result.cost_usd, **_token_kwargs(result))
 
-    parsed = parse_compound_output(result.result)
+    parsed = parse_compound_output(result.result, result.messages)
 
     if not parsed["captured"]:
         click.echo(click.style(f"  Nothing notable: {parsed['reason'][:120]}", fg='yellow'))
