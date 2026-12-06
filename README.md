@@ -72,6 +72,8 @@ The loop decides what to work on when it starts and keeps that queue in memory. 
 
 Aborting from the ESC menu while a story is being reviewed is not a verdict. The story stays `implemented` and still owes its review: nothing is shipped, and the next run starts with that review.
 
+A session may make a [git worktree](https://git-scm.com/docs/git-worktree) for itself, to build and test in a clean copy. pralph notes the worktrees that appear while its sessions run and removes one after the story, as soon as nothing is lost with it: nothing in it is uncommitted or untracked, and its commits are in the checkout (as they are, or applied or cherry-picked). Build output that git ignores goes with it. A worktree that still holds work stays and is looked at again after every story and by the next run; pralph says once why it kept it. Worktrees that existed before the run, locked ones (`git worktree lock`) and the story worktrees of [a branch per story](#a-branch-per-story-worktrees-pull-requests-merges) are never touched. `"keep_session_worktrees": true` switches this off.
+
 `pralph review --story-id AUTH-001` runs the reviewer by itself on a story that is already implemented — after changing `.pralph/review-prompt.md`, or after fixing something by hand. A rejection puts the story into rework, and `pralph implement --story-id AUTH-001` continues from the feedback.
 
 By default all of this happens on whatever branch is checked out. pralph can also give every story its own branch and worktree, hand the reviewed branch to a ship step of yours that opens the pull request, and hold dependent stories back until that pull request is merged. See [A branch per story](#a-branch-per-story-worktrees-pull-requests-merges).
@@ -821,6 +823,7 @@ pralph uses JSON config files for persistent settings. Config is resolved in ord
 | `base_branch` | `string` | remote default | Branch that story branches start from and are merged into |
 | `ship_timeout` | `int` | `3600` | Seconds the ship step may run |
 | `merge_poll_interval` | `int` | `300` | Seconds between looks at the open pull requests while waiting |
+| `keep_session_worktrees` | `bool` | `false` | Leave the worktrees that sessions made for themselves in place, also when they are clean and their commits are in the checkout |
 
 Set user-wide defaults in `~/.pralph/config.json`. Override per-project in `.pralph/config.json` (e.g. disable global saving for a throwaway project).
 

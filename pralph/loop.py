@@ -62,6 +62,7 @@ from pralph.runner import (
     story_reload_requests,
 )
 from pralph.state import StateManager
+from pralph.worktrees import SessionWorktrees
 
 # Foundation categories to prioritize in implementation
 FOUNDATION_CATEGORIES = frozenset({
@@ -1121,20 +1122,23 @@ def run_implement_loop(
     loop waits for the open pull requests — or stops, with ``wait=False``.
     """
     flow = ship_lib.Flow(state)
+    session_worktrees = SessionWorktrees(state, own_dir=flow.settings.worktree_dir)
     try:
         return _run_implement_loop(
-            state, flow, model=model, max_iterations=max_iterations, cooldown=cooldown, story_id=story_id,
+            state, flow, session_worktrees, model=model, max_iterations=max_iterations, cooldown=cooldown, story_id=story_id,
             phase1=phase1, review=review, compound=compound, save_global=save_global, user_prompt=user_prompt,
             extra_tools=extra_tools, verbose=verbose, dangerously_skip_permissions=dangerously_skip_permissions,
             max_budget_usd=max_budget_usd, tracker=tracker, wait=wait,
         )
     finally:
+        session_worktrees.tidy()
         flow.restore()
 
 
 def _run_implement_loop(
     state: StateManager,
     flow: ship_lib.Flow,
+    session_worktrees: SessionWorktrees,
     *,
     model: str,
     max_iterations: int,
@@ -1539,8 +1543,20 @@ def _run_implement_loop(
             return True
         return False
 
+    def tidied(step: Callable[..., IterationResult]) -> Callable[..., IterationResult]:
+        """After a story's sessions: remove the worktrees they made for themselves and are done with."""
+        def run(*args) -> IterationResult:
+            try:
+                return step(*args)
+            finally:
+                session_worktrees.tidy()
+        return run
+
     with story_reload_requests():
-        return _run_loop("implement", state, max_iterations, cooldown, iteration_fn, completion_fn, resume_fn, verbose, dangerously_skip_permissions)
+        return _run_loop(
+            "implement", state, max_iterations, cooldown, tidied(iteration_fn), completion_fn, tidied(resume_fn),
+            verbose, dangerously_skip_permissions,
+        )
 
 
 def _sync_tracker(tracker, *, push_missing: bool = False) -> None:
