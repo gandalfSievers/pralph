@@ -41,6 +41,7 @@ from pralph.state import StateManager
 DEFAULT_SHIP_TOOLS = "Read,Glob,Grep,Bash"
 DEFAULT_SHIP_TIMEOUT = 3600   # a ship step may run its own review rounds
 DEFAULT_POLL_INTERVAL = 300   # seconds between looks at the open pull requests
+DEFAULT_REVIEW_BOT_ROUNDS = 3  # reworks for the review bot per story, before it is left to people
 
 # Dependencies that will never bring code: nothing to wait for.
 _NO_CODE = (StoryStatus.skipped, StoryStatus.duplicate, StoryStatus.external)
@@ -66,6 +67,16 @@ class Settings:
     ship_tools: str = DEFAULT_SHIP_TOOLS
     ship_timeout: int = DEFAULT_SHIP_TIMEOUT
     poll_interval: int = DEFAULT_POLL_INTERVAL
+    review_bot: ReviewBot | None = None
+
+
+@dataclass
+class ReviewBot:
+    """A bot that comments a verdict on every push: below ``passes_with`` the story goes back to rework."""
+
+    author: str
+    passes_with: str
+    max_rounds: int = DEFAULT_REVIEW_BOT_ROUNDS
 
 
 def ship_prompt_path(state: StateManager) -> Path:
@@ -102,7 +113,18 @@ def load_settings(state: StateManager) -> Settings:
         ship_tools=tools,
         ship_timeout=_positive(state.get_config("ship_timeout", None), DEFAULT_SHIP_TIMEOUT),
         poll_interval=_positive(state.get_config("merge_poll_interval", None), DEFAULT_POLL_INTERVAL),
+        review_bot=_review_bot(state.get_config("review_bot", None)),
     )
+
+
+def _review_bot(raw) -> ReviewBot | None:
+    if not isinstance(raw, dict):
+        return None
+    author = str(raw.get("author") or "").strip()
+    passes_with = str(raw.get("passes_with") or "").strip()
+    if not author or not passes_with:
+        return None
+    return ReviewBot(author, passes_with, _positive(raw.get("max_rounds"), DEFAULT_REVIEW_BOT_ROUNDS))
 
 
 def _positive(value, default: int) -> int:
@@ -443,8 +465,21 @@ class Flow:
         return (
             f"{prompt}\n\n## What is being shipped\n\n" + "\n".join(context) + "\n\n"
             "The story is implemented, committed on that branch and has passed pralph's review.\n"
-            "Do not wait for reviewers or for the merge — pralph watches the pull request itself.\n\n"
-            "End your answer with the URL of the pull request on a line of its own.\n"
+            + self._waiting_instructions() +
+            "\nEnd your answer with the URL of the pull request on a line of its own.\n"
+        )
+
+    def _waiting_instructions(self) -> str:
+        bot = self.settings.review_bot
+        if bot is None:
+            return "Do not wait for reviewers or for the merge — pralph watches the pull request itself.\n"
+        return (
+            f"After each push, wait for the checks and for the newest pull request comment by `{bot.author}`, "
+            f"which reviews the pushed commit. Until that comment contains `{bot.passes_with}`, fix every finding "
+            "a change on this branch can fix, the minor ones too, review the fix locally and push again, "
+            f"for at most {bot.max_rounds} rounds. A finding only a person can settle (a permission to confirm, "
+            "a decision to make) is not fixed by code: name it in your answer.\n"
+            "Do not wait for people's reviews or for the merge — pralph watches the pull request for those.\n"
         )
 
     def pr_for_branch(self, workdir: Path, branch: str) -> str:
@@ -543,6 +578,36 @@ class Flow:
             newest = max(newest, max(str(c["created_at"]) for c in comments))
         return "\n".join(lines).strip() + "\n", newest
 
+    def _bot_verdict(self, story: Story, pr: dict, pr_url: str, since: str, info: dict) -> tuple[str, str, dict]:
+        """The review bot's newest comment, if it is newer than ``since`` and does not pass the pull request.
+
+        Returns (text for the rework, its timestamp, the git info with the round counted).
+        """
+        bot = self.settings.review_bot
+        if bot is None:
+            return "", since, info
+        verdicts = [c for c in pr.get("comments") or [] if isinstance(c, dict)
+                    and (c.get("author") or {}).get("login") == bot.author and str(c.get("createdAt") or "") > since]
+        if not verdicts:
+            return "", since, info
+        newest = max(verdicts, key=lambda c: str(c["createdAt"]))
+        body = str(newest.get("body") or "").strip()
+        if bot.passes_with in body:
+            return "", since, info
+        rounds = int(info.get("review_bot_rounds") or 0)
+        if rounds >= bot.max_rounds:
+            self._warn(f"bot-rounds:{story.id}", f"{story.id}: {bot.author} still does not pass {pr_url} after "
+                       f"{rounds} reworks — left to people")
+            return "", since, info
+        text = "\n".join([
+            "# The review bot did not pass the pull request", "", pr_url, "",
+            f"It passes a pull request with `{bot.passes_with}`. Its review of the last push:", "",
+            body, "",
+            "Fix every finding that a change on this branch can fix, the minor ones too. A finding only a person can "
+            "settle (a permission to confirm, a decision to make) is not fixed by code: name it in your summary.",
+        ])
+        return text + "\n", str(newest["createdAt"]), {**info, "review_bot_rounds": rounds + 1}
+
     def _branch_merged(self, info: dict) -> bool:
         """Is everything on the story's branch in the base branch (also after a squash merge)?"""
         branch = info.get("branch") or ""
@@ -598,7 +663,7 @@ class Flow:
                 self._retire(story)  # merged as far as the tracker knows: the worktree is done with
                 continue
             if story.status == StoryStatus.shipped and pr_url:
-                pr = self._gh_json(["pr", "view", pr_url, "--json", "state,reviews,url"], self.root)
+                pr = self._gh_json(["pr", "view", pr_url, "--json", "state,reviews,comments,url"], self.root)
                 if isinstance(pr, dict):
                     if pr.get("state") == "MERGED":
                         mark(story, StoryStatus.merged, f"Pull request merged: {pr_url}", pr_url=pr_url)
@@ -607,11 +672,16 @@ class Flow:
                         mark(story, StoryStatus.skipped, f"Pull request closed without a merge: {pr_url}",
                              reason=f"The pull request {pr_url} was closed without being merged.")
                     else:
-                        feedback, newest = self._requested_changes(pr, pr_url, str(info.get("pr_feedback_at") or ""))
+                        since = str(info.get("pr_feedback_at") or "")
+                        feedback, newest = self._requested_changes(pr, pr_url, since)
+                        note = f"Changes requested on {pr_url}"
+                        if not feedback:
+                            feedback, newest, info = self._bot_verdict(story, pr, pr_url, since, info)
+                            note = f"The review bot did not pass {pr_url}"
                         if feedback:
                             self.state.write_review_feedback(story.id, feedback)
                             self._save_info(story, {**info, "pr_feedback_at": newest})
-                            mark(story, StoryStatus.rework, f"Changes requested on {pr_url}", pr_url=pr_url)
+                            mark(story, StoryStatus.rework, note, pr_url=pr_url)
                     continue
             # No pull request to ask (or no gh): the branch itself tells.
             if story.status in (StoryStatus.shipped, StoryStatus.implemented) and info.get("branch"):

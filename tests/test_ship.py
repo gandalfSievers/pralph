@@ -672,6 +672,78 @@ def test_comments_alone_do_not_send_a_story_back(repo, github) -> None:
     assert ship_lib.Flow(state).refresh() == [] and status(state, "DB-001") == StoryStatus.shipped
 
 
+def with_review_bot(state: StateManager, **bot) -> None:
+    cfg = state.state_dir / "config.json"
+    review_bot = {"author": "review-bot", "passes_with": "Score: 10/10", **bot}
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "review_bot": review_bot}))
+
+
+def bot_says(github: GitHub, url: str, body: str, at: str) -> None:
+    github.pull(url).setdefault("comments", []).append(
+        {"author": {"login": "review-bot"}, "body": body, "createdAt": at})
+
+
+def test_a_review_bot_below_its_pass_mark_sends_the_story_back(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    bot_says(github, url, "Score: 8/10, stale", "2026-01-02T09:00:00Z")
+    bot_says(github, url, "Minor: the echo swallows a failure.\n\n### Score: 9/10", "2026-01-02T10:00:00Z")
+    github.pull(url)["comments"].append({"author": {"login": "kim"}, "body": "Score: 1/10", "createdAt": "2026-01-02T11:00:00Z"})
+    run(state, claude)
+
+    assert claude.calls[-3:] == [("implement", "DB-001"), ("review", "DB-001"), ("ship", "DB-001")]
+    rework = claude.prompts[("implement", "DB-001")]
+    assert "the echo swallows a failure" in rework and "stale" not in rework and "1/10" not in rework
+    assert status(state, "DB-001") == StoryStatus.shipped
+
+    before = len(claude.calls)
+    run(state, claude)
+    assert len(claude.calls) == before, "the same verdict is not acted on twice"
+
+    bot_says(github, url, "### Score: 10/10", "2026-01-03T10:00:00Z")
+    run(state, claude)
+    assert len(claude.calls) == before and status(state, "DB-001") == StoryStatus.shipped
+
+
+def test_a_review_bot_gets_at_most_its_rounds(repo, github, capsys) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state, max_rounds=1)
+    bot_says(github, url, "Score: 9/10", "2026-01-02T10:00:00Z")
+    run(state, claude)
+    reworks = claude.calls.count(("implement", "DB-001"))
+
+    bot_says(github, url, "Score: 9/10 again", "2026-01-03T10:00:00Z")
+    run(state, claude)
+    assert claude.calls.count(("implement", "DB-001")) == reworks
+    assert status(state, "DB-001") == StoryStatus.shipped
+    assert "still does not pass" in capsys.readouterr().out
+
+
+def test_with_a_review_bot_the_ship_step_answers_it_before_it_returns(repo, github) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    with_ship_step(state)
+    with_review_bot(state, max_rounds=2)
+    claude = Claude()
+    run(state, claude)
+    prompt = claude.prompts[("ship", "DB-001")]
+    assert "newest pull request comment by `review-bot`" in prompt and "contains `Score: 10/10`" in prompt
+    assert "at most 2 rounds" in prompt and "Do not wait for reviewers" not in prompt
+
+
+def test_without_a_review_bot_the_ship_step_does_not_wait(repo, github) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    with_ship_step(state)
+    claude = Claude()
+    run(state, claude)
+    assert "Do not wait for reviewers or for the merge" in claude.prompts[("ship", "DB-001")]
+
+
+def test_without_a_review_bot_its_comments_are_only_comments(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    bot_says(github, url, "Score: 2/10", "2026-01-02T10:00:00Z")
+    assert ship_lib.Flow(state).refresh() == [] and status(state, "DB-001") == StoryStatus.shipped
+
+
 def test_closed_pull_request_skips_the_story_and_says_so(repo, github, capsys) -> None:
     state, claude, url = shipped(repo, github)
     github.pull(url)["state"] = "CLOSED"

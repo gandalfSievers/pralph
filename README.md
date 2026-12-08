@@ -438,6 +438,7 @@ A story then goes through these steps:
 3. **Ship.** After an approved review pralph runs `.pralph/ship.md` — your prompt — in the story's directory. The story becomes `shipped` when the step answers with the URL of a pull request. pralph itself never pushes and never opens a pull request: without `ship.md` the story stays `implemented` on its branch, and merging is up to you. If a run dies or is stopped between the implementation and the pull request, the next `pralph implement` picks the story up where it was left — the review if it was still to come, then the ship step — before it starts anything new.
 4. **Wait for the merge.** A story is `merged` once its pull request is merged (or, without one, once its branch is in the base branch — squash merges count). Only then do the stories that depend on it start, on a base branch that contains its work. Meanwhile pralph works on stories nothing holds back.
 5. **React to the review.** When a reviewer requests changes on the pull request, the review and its comments become the story's rework feedback: it is implemented again on the same branch, reviewed, and the ship step is run again to update the pull request. A pull request that is closed without a merge skips the story, and pralph says so.
+6. **React to a review bot.** With `review_bot` configured, the bot's newest comment counts as a verdict: when it lacks the pass marker (e.g. `Score: 10/10`), the comment becomes rework feedback the same way. The ship step is told to answer the bot itself first: after each push it waits for the bot's comment and fixes and pushes again until it passes, for at most `max_rounds` rounds. The rework is the fallback for what is still below the mark when the step returns; after `max_rounds` reworks (default 3) for the bot, the story is left to people.
 
 When nothing can be worked on but pull requests are still open, `implement` waits and looks at them every five minutes (`merge_poll_interval`). `pralph implement --no-wait` stops instead; the next run carries on from wherever the merges have got to.
 
@@ -823,6 +824,7 @@ pralph uses JSON config files for persistent settings. Config is resolved in ord
 | `base_branch` | `string` | remote default | Branch that story branches start from and are merged into |
 | `ship_timeout` | `int` | `3600` | Seconds the ship step may run |
 | `merge_poll_interval` | `int` | `300` | Seconds between looks at the open pull requests while waiting |
+| `review_bot` | `object` | — | `{"author": "<login>", "passes_with": "Score: 10/10", "max_rounds": 3}`: a pull request comment by that login without `passes_with` sends the story back to rework |
 | `keep_session_worktrees` | `bool` | `false` | Leave the worktrees that sessions made for themselves in place, also when they are clean and their commits are in the checkout |
 
 Set user-wide defaults in `~/.pralph/config.json`. Override per-project in `.pralph/config.json` (e.g. disable global saving for a throwaway project).
