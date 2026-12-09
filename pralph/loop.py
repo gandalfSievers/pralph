@@ -1332,6 +1332,9 @@ def _run_implement_loop(
             if tracker is not None:
                 _sync_tracker(tracker)
             _report_flow_changes(flow.refresh())
+            unfinished = _unfinished_story(state)
+            if unfinished is not None:  # a pull request that conflicts with its base goes back to the ship step
+                return _finish_unfinished(state, flow, unfinished, i, review=False, **claude)
             story_queue = _refresh_queue()
 
         story = story_queue.pop(0)

@@ -19,7 +19,9 @@ same branch, and gives up on a pull request that was closed.
 What a story's ``metadata["git"]`` holds: ``branch``, ``base``, ``start`` (the
 commit a new branch started from), ``worktree`` (if it has one), ``pr_url``,
 ``pr_feedback_at`` (the newest review comment already turned into rework) and
-``ship_error`` / ``ship_error_at`` (why the last ship step opened no pull request).
+``ship_error`` / ``ship_error_at`` (why the last ship step opened no pull request),
+``rebase_onto`` (the base the ship step is to rebase a conflicting pull request onto)
+and ``rebased_onto`` (the base head of the last rebase, so it is not tried twice).
 """
 
 from __future__ import annotations
@@ -457,7 +459,15 @@ class Flow:
         ]
         if values["linear_id"]:
             context.append(f"- Linear issue: {values['linear_id']} {values['linear_url']}".rstrip())
-        if values["pr_url"]:
+        if values["pr_url"] and info.get("rebase_onto"):
+            context.append(
+                f"- A pull request for this branch is already open: {values['pr_url']} — it conflicts with "
+                f"`{info['rebase_onto']}`. Fetch, rebase the "
+                f"branch onto `origin/{info['rebase_onto']}` and resolve the conflicts so that both sides' changes "
+                "survive, run the checks, review the rebased branch, and push it with `--force-with-lease` "
+                "pinned to the remote head you rebased from. Update that pull request, do not open another"
+            )
+        elif values["pr_url"]:
             context.append(
                 f"- A pull request for this branch is already open: {values['pr_url']} — "
                 "it was reworked after review comments; update that pull request, do not open another"
@@ -491,6 +501,7 @@ class Flow:
         info = dict(git_info(story))
         again = bool(info.get("pr_url"))
         info["pr_url"] = pr_url
+        info.pop("rebase_onto", None)
         info.pop("ship_error", None)
         info.pop("ship_error_at", None)
         self._save_info(story, info)
@@ -578,6 +589,12 @@ class Flow:
             newest = max(newest, max(str(c["created_at"]) for c in comments))
         return "\n".join(lines).strip() + "\n", newest
 
+    @staticmethod
+    def _needs_rebase(pr: dict, info: dict) -> bool:
+        """The pull request conflicts with its base, and not with a base head it was already rebased onto."""
+        return pr.get("mergeable") == "CONFLICTING" and bool(pr.get("baseRefOid")) \
+            and pr["baseRefOid"] != info.get("rebased_onto")
+
     def _bot_verdict(self, story: Story, pr: dict, pr_url: str, since: str, info: dict) -> tuple[str, str, dict]:
         """The review bot's newest comment, if it is newer than ``since`` and does not pass the pull request.
 
@@ -663,7 +680,8 @@ class Flow:
                 self._retire(story)  # merged as far as the tracker knows: the worktree is done with
                 continue
             if story.status == StoryStatus.shipped and pr_url:
-                pr = self._gh_json(["pr", "view", pr_url, "--json", "state,reviews,comments,url"], self.root)
+                pr = self._gh_json(
+                    ["pr", "view", pr_url, "--json", "state,reviews,comments,url,mergeable,baseRefName,baseRefOid"], self.root)
                 if isinstance(pr, dict):
                     if pr.get("state") == "MERGED":
                         mark(story, StoryStatus.merged, f"Pull request merged: {pr_url}", pr_url=pr_url)
@@ -682,6 +700,13 @@ class Flow:
                             self.state.write_review_feedback(story.id, feedback)
                             self._save_info(story, {**info, "pr_feedback_at": newest})
                             mark(story, StoryStatus.rework, note, pr_url=pr_url)
+                        elif self._needs_rebase(pr, info):
+                            base = str(pr.get("baseRefName") or info.get("base") or self.base_branch())
+                            self._save_info(story, {**info, "rebase_onto": base, "rebased_onto": pr["baseRefOid"]})
+                            note = f"{pr_url} conflicts with {base}: rebasing"
+                            changes.append((story.id, story.status.value, StoryStatus.implemented.value, note))
+                            self.state.mark_story_status(story.id, StoryStatus.implemented, summary=note,
+                                                         extra={"pr_url": pr_url}, next_step="ship")
                     continue
             # No pull request to ask (or no gh): the branch itself tells.
             if story.status in (StoryStatus.shipped, StoryStatus.implemented) and info.get("branch"):

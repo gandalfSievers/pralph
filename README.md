@@ -290,7 +290,7 @@ To use a different directory, set `spec_dir` in the [configuration](#configurati
 
 ### Linear mode
 
-Turn the whole plan into a Linear project and run the implementation off the tickets.
+Turn the whole plan into a Linear project and run the implementation off the tickets — or work off [a single issue](#one-issue-no-project), with no project at all.
 
 ```bash
 pralph linear oauth                   # log in through the browser, once (see below)
@@ -395,6 +395,25 @@ pralph linear scope --read-write       # back to the full sync
 
 Everything in the first table still applies: what people change in Linear is respected. A ticket moved to Done counts as implemented, one moved back to Todo is implemented again.
 
+#### One issue, no project
+
+A piece of work that already has its ticket doesn't need a project. Link the checkout to the issue itself:
+
+```bash
+pralph linear link ENG-123                  # or the issue's URL
+pralph implement
+```
+
+Or skip the link: in a checkout that is not linked yet, `pralph implement --story-id ENG-123` links it to that issue first (when you are logged in, and no local story is called `ENG-123`).
+
+| In Linear | Work |
+|---|---|
+| The issue has no sub-issues | The issue itself is the one story |
+| The issue has sub-issues (at any depth, up to five levels) | The sub-issues are the stories; the issue is their parent, and pralph closes it with its last sub-issue |
+| A sub-issue is moved to another parent, or archived | Dropped from the run, like an issue that leaves a project |
+
+Stories added later (`stories`, `add`, `ideate`, ...) and `pralph linear push` create **sub-issues of the linked issue**, in no project; no category parent issues are made. Everything else is as with a project: the sync before every story, the comments, the state transitions, a branch per story named after the ticket, `--label` and `--assignee` scopes, and `--read-mostly` (then pralph never closes the issue or its sub-issues, and creates none). A `--milestone` scope needs a project.
+
 #### Logging in
 
 ```bash
@@ -438,7 +457,8 @@ A story then goes through these steps:
 3. **Ship.** After an approved review pralph runs `.pralph/ship.md` — your prompt — in the story's directory. The story becomes `shipped` when the step answers with the URL of a pull request. pralph itself never pushes and never opens a pull request: without `ship.md` the story stays `implemented` on its branch, and merging is up to you. If a run dies or is stopped between the implementation and the pull request, the next `pralph implement` picks the story up where it was left — the review if it was still to come, then the ship step — before it starts anything new.
 4. **Wait for the merge.** A story is `merged` once its pull request is merged (or, without one, once its branch is in the base branch — squash merges count). Only then do the stories that depend on it start, on a base branch that contains its work. Meanwhile pralph works on stories nothing holds back.
 5. **React to the review.** When a reviewer requests changes on the pull request, the review and its comments become the story's rework feedback: it is implemented again on the same branch, reviewed, and the ship step is run again to update the pull request. A pull request that is closed without a merge skips the story, and pralph says so.
-6. **React to a review bot.** With `review_bot` configured, the bot's newest comment counts as a verdict: when it lacks the pass marker (e.g. `Score: 10/10`), the comment becomes rework feedback the same way. The ship step is told to answer the bot itself first: after each push it waits for the bot's comment and fixes and pushes again until it passes, for at most `max_rounds` rounds. The rework is the fallback for what is still below the mark when the step returns; after `max_rounds` reworks (default 3) for the bot, the story is left to people.
+6. **Rebase a conflicting pull request.** When GitHub reports that the pull request conflicts with its base branch, the ship step runs again, told to rebase onto the base, resolve the conflicts, review and push with `--force-with-lease`. A rebase onto the same base head is tried only once.
+7. **React to a review bot.** With `review_bot` configured, the bot's newest comment counts as a verdict: when it lacks the pass marker (e.g. `Score: 10/10`), the comment becomes rework feedback the same way. The ship step is told to answer the bot itself first: after each push it waits for the bot's comment and fixes and pushes again until it passes, for at most `max_rounds` rounds. The rework is the fallback for what is still below the mark when the step returns; after `max_rounds` reworks (default 3) for the bot, the story is left to people.
 
 When nothing can be worked on but pull requests are still open, `implement` waits and looks at them every five minutes (`merge_poll_interval`). `pralph implement --no-wait` stops instead; the next run carries on from wherever the merges have got to.
 
@@ -630,7 +650,7 @@ Accepts an optional positional instruction (e.g. `pralph refine -s AUTH-001 "spl
 | `--review` / `--no-review` | on | Run reviewer after each implementation |
 | `--compound` / `--no-compound` | off | Capture learnings after each story |
 | `--prompt` | — | Guidance for implementation (e.g. "use FastAPI") |
-| `--linear` / `--no-linear` | on when linked | Work off the linked Linear project |
+| `--linear` / `--no-linear` | on when linked | Work off the linked Linear project or issue. In a checkout that is not linked, `--story-id ENG-123` links it to that issue (unless `--no-linear`) |
 | `--wait` / `--no-wait` | on | With [a branch per story](#a-branch-per-story-worktrees-pull-requests-merges): when nothing else can be worked on, wait for the open pull requests to be merged |
 | `--reset` | off | Reset phase state and start fresh |
 
@@ -639,8 +659,8 @@ Accepts an optional positional instruction (e.g. `pralph refine -s AUTH-001 "spl
 | Command | Description |
 |---|---|
 | `linear push` | Create the Linear project, parent issues, sub-issues and blocking relations for everything not in Linear yet |
-| `linear pull` | Sync the backlog from the Linear project |
-| `linear link PROJECT` | Attach to an existing Linear project (URL, ID or name) and rebuild the backlog from it. Takes the scope options below |
+| `linear pull` | Sync the backlog from the linked Linear project or issue |
+| `linear link PROJECT_OR_ISSUE` | Attach to an existing Linear project (URL, ID or name), or to [a single issue](#one-issue-no-project) (`ENG-123` or its URL), and rebuild the backlog from it. Takes the scope options below |
 | `linear scope` | Show or change which issues of the project are this checkout's work, and whether the link is read-mostly |
 | `linear status` | Show the link, how pralph authenticates, and the ticket states as of the last sync |
 | `linear oauth` | Log in to Linear through the browser (`--logout` to log out) |
@@ -662,7 +682,7 @@ Accepts an optional positional instruction (e.g. `pralph refine -s AUTH-001 "spl
 | `--label` | — | Only issues with this label |
 | `--clear` | off | `linear scope` only: drop the current scope first |
 | `--read-mostly` | off | Only comment and move issues to In Progress. `linear scope` also takes `--read-write` to switch back |
-| `--team` | — | `linear link` only: team key, if the project belongs to several teams |
+| `--team` | — | `linear link` only: team key, if the project belongs to several teams (for an issue: a check that it is that team's) |
 
 #### `review`
 

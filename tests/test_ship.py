@@ -744,6 +744,53 @@ def test_without_a_review_bot_its_comments_are_only_comments(repo, github) -> No
     assert ship_lib.Flow(state).refresh() == [] and status(state, "DB-001") == StoryStatus.shipped
 
 
+def test_a_conflicting_pull_request_is_rebased_by_the_ship_step(repo, github, capsys) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    github.pull(url).update(mergeable="CONFLICTING", baseRefName="main", baseRefOid="aaa111")
+    ps = run(state, claude)
+
+    assert claude.calls[-1] == ("ship", "DB-001") and claude.calls.count(("implement", "DB-001")) == 1
+    prompt = claude.prompts[("ship", "DB-001")]
+    assert f"already open: {url} — it conflicts with `main`" in prompt and "onto `origin/main`" in prompt and "--force-with-lease" in prompt
+    assert status(state, "DB-001") == StoryStatus.shipped and claude.pulls == 1
+    assert "rebase_onto" not in story(state, "DB-001").metadata["git"]
+    assert f"DB-001: shipped → implemented ({url} conflicts with main: rebasing)" in capsys.readouterr().out
+    assert ps.completion_reason == "waiting"
+
+    before = len(claude.calls)
+    run(state, claude)
+    assert len(claude.calls) == before, "a rebase onto the same base head is not tried twice"
+
+    github.pull(url)["baseRefOid"] = "bbb222"
+    run(state, claude)
+    assert claude.calls[before:] == [("ship", "DB-001")]
+
+
+def test_a_mergeable_pull_request_is_left_alone(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    for mergeable in ("MERGEABLE", "UNKNOWN"):
+        github.pull(url).update(mergeable=mergeable, baseRefName="main", baseRefOid="aaa111")
+        assert ship_lib.Flow(state).refresh() == [] and status(state, "DB-001") == StoryStatus.shipped
+
+
+def test_the_waiting_loop_rebases_a_pull_request_that_starts_to_conflict(repo, github, monkeypatch) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    naps: list[int] = []
+
+    def nap(flow: ship_lib.Flow) -> None:
+        naps.append(1)
+        if len(naps) == 1:
+            github.pull(url).update(mergeable="CONFLICTING", baseRefName="main", baseRefOid="ccc333")
+        if len(naps) == 3:
+            github.pull(url)["state"] = "MERGED"
+        assert len(naps) < 6, "the loop never came out of waiting"
+
+    monkeypatch.setattr(ship_lib.Flow, "sleep", nap)
+    run(state, claude, wait=True)
+    assert claude.calls.count(("ship", "DB-001")) == 2 and "conflicts with `main`" in claude.prompts[("ship", "DB-001")]
+    assert status(state, "DB-001") == StoryStatus.merged
+
+
 def test_closed_pull_request_skips_the_story_and_says_so(repo, github, capsys) -> None:
     state, claude, url = shipped(repo, github)
     github.pull(url)["state"] = "CLOSED"
