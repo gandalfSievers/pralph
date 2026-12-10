@@ -7,7 +7,8 @@ nothing to set up in Linear first (see ``pralph.linear_oauth``).
 
 Covers exactly what pralph needs: teams and workflow states, creating a
 project with issues / sub-issues / blocking relations, moving issues through
-the workflow, commenting, and reading a project's issues back.
+the workflow, commenting, and reading a project's issues back — or one issue
+and its sub-issues, for a backlog linked to a single ticket.
 
 Authentication: the OAuth login of ``pralph linear oauth``, refreshed as
 needed. API keys are not used.
@@ -28,6 +29,8 @@ MCP_URL = "https://mcp.linear.app/mcp"
 PROTOCOL_VERSION = "2025-06-18"
 
 _PAGE_SIZE = 250
+# How many levels of sub-issues ``issue_tree`` reads below a linked issue.
+_MAX_TREE_DEPTH = 5
 
 # transport(tool name, arguments) → the tool's result, parsed.
 Transport = Callable[[str, dict], Any]
@@ -47,7 +50,7 @@ TOOLS: dict[str, list[str]] = {
     "list_issue_statuses": ["team"],
     "get_project": ["query"],
     "list_projects": ["query", "limit", "cursor", "fields"],
-    "list_issues": ["project", "limit", "cursor", "fields", "orderBy"],
+    "list_issues": ["project", "parentId", "limit", "cursor", "fields", "orderBy"],
     "get_issue": ["id", "fields"],
     "list_milestones": ["project"],
     "list_issue_labels": ["name", "team", "limit", "cursor"],
@@ -427,6 +430,49 @@ class LinearClient:
         for issue in issues:
             if issue["parent_id"]:
                 issue["parent_id"] = by_identifier.get(issue["parent_id"], issue["parent_id"])
+        return issues
+
+    def issue(self, reference: str) -> dict | None:
+        """One issue by ID or identifier (ENG-123), flattened; None if there is none."""
+        try:
+            found = self.call("get_issue", id=reference, fields=ISSUE_FIELDS)
+        except LinearError as e:
+            if "could not find" in str(e).lower() or "not found" in str(e).lower():
+                return None
+            raise
+        if not isinstance(found, dict) or not found.get("id") or found.get("archivedAt"):
+            return None
+        return _flatten_issue(found)
+
+    def issue_tree(self, root_id: str, *, max_depth: int = _MAX_TREE_DEPTH) -> list[dict]:
+        """An issue and every (non-archived) issue below it, flattened; [] if the issue is gone.
+
+        Listed like ``project_issues``: parents are IDs, relations not read.
+        Sub-issues are listed one level per call, so this costs one call per
+        issue that is read, down to ``max_depth`` levels.
+        """
+        root = self.issue(root_id)
+        if root is None:
+            return []
+        issues = [root]
+        level = [root]
+        for _ in range(max_depth):
+            below: list[dict] = []
+            for parent in level:
+                nodes = self._pages(
+                    "list_issues", "issues", parentId=parent["id"], limit=_PAGE_SIZE,
+                    fields=ISSUE_FIELDS, orderBy="createdAt",
+                )
+                for node in nodes:
+                    if node.get("archivedAt"):
+                        continue
+                    child = _flatten_issue(node)
+                    child["parent_id"] = parent["id"]
+                    below.append(child)
+            if not below:
+                break
+            issues += below
+            level = below
         return issues
 
     def issue_blockers(self, issue_id: str) -> list[str]:

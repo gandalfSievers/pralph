@@ -10,6 +10,11 @@ From then on the tickets are the source of truth for *what* to work on:
 * story status changes are pushed back as workflow transitions and comments
   (wired through ``StateManager.add_story_listener``).
 
+A backlog can also be linked to a single issue instead of a project
+(``LinearLink.issue_id``): that issue is the work — or, once it has
+sub-issues, they are — and stories added later become its sub-issues. No
+project is needed or created.
+
 The link can be scoped to a milestone, an assignee and/or a label
 (``LinearLink.scope``). Then only matching issues become work, and nothing
 outside the scope is ever written to — the way to share a Linear project with
@@ -70,6 +75,9 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 # The slug ID closes the project segment of a project URL, whatever follows:
 # .../project/shop-1a2b3c4d5e6f, .../project/shop-1a2b3c4d5e6f/overview?x=1
 _SLUG_ID_RE = re.compile(r"/project/(?:[^/?#]*-)?([0-9a-f]{12})(?=[/?#]|$)", re.IGNORECASE)
+# An issue identifier (ENG-123), and one in an issue URL: .../issue/ENG-123/some-title
+_ISSUE_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$", re.IGNORECASE)
+_ISSUE_URL_RE = re.compile(r"/issue/([A-Z][A-Z0-9]*-\d+)(?=[/?#]|$)", re.IGNORECASE)
 
 # What a local status means for the ticket's workflow state class.
 _STATUS_CLASS = {
@@ -106,13 +114,18 @@ _ACTIONABLE = (StoryStatus.pending, StoryStatus.rework, StoryStatus.error, Story
 
 @dataclass
 class LinearLink:
-    """``.pralph/linear.json`` — which Linear project this backlog lives in."""
+    """``.pralph/linear.json`` — which Linear project (or single issue) this backlog lives in."""
 
     team_id: str = ""
     team_key: str = ""
     project_id: str = ""
     project_name: str = ""
     project_url: str = ""
+    # Linked to one issue instead of a project: the issue and its sub-issues are the work.
+    issue_id: str = ""
+    issue_identifier: str = ""
+    issue_title: str = ""
+    issue_url: str = ""
     # category → {id, identifier, url, state_type} of the parent issue
     epics: dict[str, dict] = field(default_factory=dict)
     # Which issues of the project are this checkout's work. Any of:
@@ -131,7 +144,7 @@ class LinearLink:
             data = json.loads(path.read_text())
         except (json.JSONDecodeError, OSError):
             return None
-        if not isinstance(data, dict) or not data.get("project_id"):
+        if not isinstance(data, dict) or not (data.get("project_id") or data.get("issue_id")):
             return None
         known = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
         link = cls(**known)
@@ -145,6 +158,25 @@ class LinearLink:
 
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self), indent=2) + "\n")
+
+    def describe(self) -> str:
+        """What the backlog is linked to, for the command output."""
+        if self.issue_id:
+            return f"issue {self.issue_identifier}: {self.issue_title} ({self.team_key}) {self.issue_url}".rstrip()
+        return f"project {self.project_name} ({self.team_key}) {self.project_url}".rstrip()
+
+    def home(self) -> str:
+        """Where the work lives, in a sentence: 'the Linear project' / 'Linear issue ENG-1'."""
+        return f"Linear issue {self.issue_identifier}" if self.issue_id else "the Linear project"
+
+
+def issue_reference(reference: str) -> str | None:
+    """The issue identifier (ENG-123) if ``reference`` names an issue, by identifier or URL."""
+    reference = reference.strip()
+    if _ISSUE_IDENTIFIER_RE.match(reference):
+        return reference.upper()
+    m = _ISSUE_URL_RE.search(reference) if "linear.app" in reference else None
+    return m.group(1).upper() if m else None
 
 
 @dataclass
@@ -378,7 +410,7 @@ class LinearSync:
 
     @property
     def linked(self) -> bool:
-        return bool(self.link.project_id and self.link.team_id)
+        return bool((self.link.project_id or self.link.issue_id) and self.link.team_id)
 
     def _save_link(self) -> None:
         self.link.save(self.state.linear_link_path)
@@ -533,9 +565,48 @@ class LinearSync:
         self._states = None
         self._save_link()
 
+    def link_issue(self, reference: str, team_key: str | None = None) -> None:
+        """Attach this backlog to a single existing issue (identifier or URL)."""
+        identifier = issue_reference(reference)
+        if identifier is None:
+            raise LinearError(f"{reference!r} is not a Linear issue identifier or URL")
+        issue = self.client.issue(identifier)
+        if issue is None:
+            raise LinearError(f"No Linear issue found for {reference!r}")
+        # The identifier starts with the team's key (ENG-123 belongs to ENG).
+        key = issue["identifier"].rsplit("-", 1)[0].upper()
+        if team_key and team_key.upper() != key:
+            raise LinearError(f"Issue {issue['identifier']} does not belong to team {team_key}")
+        team = next((t for t in self.client.teams() if str(t.get("key", "")).upper() == key), None)
+        if team is None:
+            raise LinearError(f"Linear team {key} of issue {issue['identifier']} is not visible to this login")
+        self.link = LinearLink(
+            team_id=team["id"],
+            team_key=team.get("key", key),
+            issue_id=issue["id"],
+            issue_identifier=issue["identifier"],
+            issue_title=issue["title"],
+            issue_url=issue["url"],
+        )
+        self._states = None
+        self._save_link()
+
+    def link_to(self, reference: str, team_key: str | None = None) -> None:
+        """Link to an issue (ENG-123, issue URL) or else a project (URL, ID or name)."""
+        if issue_reference(reference):
+            self.link_issue(reference, team_key)
+        else:
+            self.link_project(reference, team_key)
+
+    def _remote_issues(self) -> list[dict]:
+        """Every issue of what the backlog is linked to: the project's, or the issue and its sub-issues."""
+        if self.link.issue_id:
+            return self.client.issue_tree(self.link.issue_id)
+        return self.client.project_issues(self.link.project_id)
+
     def _require_link(self) -> None:
         if not self.linked:
-            raise LinearError("Not linked to a Linear project — run 'pralph linear push' or 'pralph linear link'")
+            raise LinearError("Not linked to Linear — run 'pralph linear push' or 'pralph linear link'")
 
     # -- scope --
 
@@ -569,6 +640,8 @@ class LinearSync:
         self._save_link()
 
     def _resolve_milestone(self, name: str) -> dict:
+        if not self.link.project_id:
+            raise LinearError("A milestone scope needs a project — this backlog is linked to a single issue")
         milestones = self.client.project_milestones(self.link.project_id)
         wanted = name.strip().lower()
         match = [m for m in milestones if str(m.get("name", "")).strip().lower() == wanted]
@@ -646,7 +719,7 @@ class LinearSync:
         if story is None:
             return reference
         if is_outside(story):
-            where = f"the scope ({self.scope_text()})" if self.link.scope else "the Linear project"
+            where = f"the scope ({self.scope_text()})" if self.link.scope else self.link.home()
             self._warn(f"{story.id} is outside {where} — its ticket will not be updated")
         return story.id
 
@@ -694,7 +767,11 @@ class LinearSync:
         self.state.update_story(story_id, mutate, notify=False)
 
     def _create_issue(self, story: Story) -> dict:
-        epic = self._ensure_epic(story_category(story))
+        if self.link.issue_id:
+            # Linked to one issue: new work becomes its sub-issue, in no project.
+            parent_id, project_id = self.link.issue_id, None
+        else:
+            parent_id, project_id = self._ensure_epic(story_category(story))["id"], self.link.project_id
         cls = desired_class(story) or "open"
         specs = spec_lib.list_specs(self.state) if self.state.spec_mode else []
         issue = self.client.create_issue(
@@ -703,8 +780,8 @@ class LinearSync:
             description=render_description(
                 story, spec_lib.story_trace(story, specs) if specs else None, self._ac_headings[0],
             ),
-            project_id=self.link.project_id,
-            parent_id=epic["id"],
+            project_id=project_id,
+            parent_id=parent_id,
             priority=priority_to_linear(story.priority),
             # Open stories take the team's default state for new issues.
             state_id=None if cls == "open" else self._state_for(cls, story.status)["id"],
@@ -801,12 +878,17 @@ class LinearSync:
         todo = self.unpushed()
         report = PushReport(dry_run=dry_run, already_linked=len(plan) - len(todo))
 
+        on_issue = bool(self.link.issue_id)
         if dry_run:
-            report.project_name = self.link.project_name or project_name or self.default_project_name()
-            report.project_url = self.link.project_url
-            report.project_created = not self.link.project_id
-            categories = {story_category(s) for s in todo}
-            report.epics_created = sorted(c for c in categories if c not in self.link.epics)
+            if on_issue:
+                report.project_name = f"{self.link.issue_identifier}: {self.link.issue_title}"
+                report.project_url = self.link.issue_url
+            else:
+                report.project_name = self.link.project_name or project_name or self.default_project_name()
+                report.project_url = self.link.project_url
+                report.project_created = not self.link.project_id
+                categories = {story_category(s) for s in todo}
+                report.epics_created = sorted(c for c in categories if c not in self.link.epics)
             report.issues_created = [(s.id, "") for s in todo]
             in_plan = {s.id for s in plan}
             report.relations_created = sum(
@@ -815,16 +897,20 @@ class LinearSync:
             return report
 
         self._ensure_team(team_key)
-        report.project_created = self._ensure_project(project_name)
-        report.project_name = self.link.project_name
-        report.project_url = self.link.project_url
+        if on_issue:
+            report.project_name = f"{self.link.issue_identifier}: {self.link.issue_title}"
+            report.project_url = self.link.issue_url
+        else:
+            report.project_created = self._ensure_project(project_name)
+            report.project_name = self.link.project_name
+            report.project_url = self.link.project_url
 
         # What already exists (only possible if the project did): relations,
         # and tickets a previous push created without getting to record them.
         existing: dict[str, set[str]] = {}
         adopted: set[str] = set()
         if not report.project_created:
-            remote = self.client.project_issues(self.link.project_id)
+            remote = self._remote_issues()
             adopted = self._adopt_existing(todo, remote)
             report.already_linked += len(adopted)
             # Relations are only drawn towards stories that have dependencies.
@@ -889,7 +975,7 @@ class LinearSync:
         taken |= {e.get("id") for e in self.link.epics.values()}
         parent_ids = {i["parent_id"] for i in remote if i["parent_id"]}
         wanted = {s.id: s for s in todo}
-        missing_epics = {
+        missing_epics = {} if self.link.issue_id else {
             epic_title(c): c for c in {story_category(s) for s in todo} if c not in self.link.epics
         }
 
@@ -914,9 +1000,9 @@ class LinearSync:
     # -- pull: Linear → backlog --
 
     def pull(self) -> PullReport:
-        """Bring the local backlog in line with the Linear project."""
+        """Bring the local backlog in line with the Linear project (or linked issue)."""
         self._require_link()
-        issues = self.client.project_issues(self.link.project_id)
+        issues = self._remote_issues()
         report = PullReport()
 
         # Parent issues are containers, not work. So are pralph's own epics,
@@ -932,7 +1018,8 @@ class LinearSync:
         report.total = len(work)
         report.out_of_scope = len(outside)
         if outside and not work:
-            self._warn(f"no issue of the project matches the scope ({self.scope_text()})")
+            where = "below the linked issue" if self.link.issue_id else "of the project"
+            self._warn(f"no issue {where} matches the scope ({self.scope_text()})")
         container_category = self._refresh_epics(containers, [i for i in leaves if i["id"] in outside])
 
         stories = self.state.load_stories()
@@ -1014,7 +1101,7 @@ class LinearSync:
             if story.status in _ACTIONABLE:
                 reason = (
                     f"Issue is outside the Linear scope ({self.scope_text()})" if link["id"] in outside
-                    else "Issue is no longer in the Linear project"
+                    else f"Issue is no longer in {self.link.home()}"
                 )
                 entries.append({
                     "story_id": story.id, "status": "skipped", "summary": reason, "source": "linear",
@@ -1244,13 +1331,18 @@ class LinearSync:
         if self.link.read_mostly:
             return  # parent issues are run by people
         for category, epic in list(self.link.epics.items()):
-            if only is not None and category != only:
+            # The linked issue (once it has sub-issues) is the parent of all the work,
+            # whatever the stories' categories.
+            is_root = bool(self.link.issue_id) and epic.get("id") == self.link.issue_id
+            if only is not None and category != only and not is_root:
                 continue
             if self.link.scope and not epic.get("in_scope"):
                 continue  # a parent outside the scope is somebody else's
             classes = [
-                state_class(story_link(s)["state_type"])  # type: ignore[index]
-                for s in stories if story_category(s) == category and story_link(s) and not is_outside(s)
+                state_class(link["state_type"])
+                for s in stories
+                if (link := story_link(s)) and not is_outside(s)
+                and (link["id"] != epic.get("id") if is_root else story_category(s) == category)
             ]
             if not classes:
                 continue

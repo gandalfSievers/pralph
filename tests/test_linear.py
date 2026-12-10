@@ -160,9 +160,14 @@ class FakeLinear:
         }
 
     def _project_issues(self, a: dict) -> dict:
-        project = self._find_project(a["project"])
         assert set(a["fields"]) == set(L.ISSUE_FIELDS)
-        issues = [i for i in self.issues.values() if i["projectId"] == project["id"] and not i.get("archived")]
+        if a.get("parentId"):
+            assert "project" not in a
+            parent = self._lookup(a["parentId"])
+            issues = [i for i in self.issues.values() if i.get("parentId") == parent["id"] and not i.get("archived")]
+        else:
+            project = self._find_project(a["project"])
+            issues = [i for i in self.issues.values() if i["projectId"] == project["id"] and not i.get("archived")]
         size = self.page_size or a["limit"]
         start = int(a.get("cursor") or 0)
         page = issues[start:start + size]
@@ -174,6 +179,8 @@ class FakeLinear:
 
     def _issue(self, a: dict) -> dict:
         issue = self._lookup(a["id"])
+        if a["fields"] == L.ISSUE_FIELDS:
+            return self._issue_node(issue)
         if issue["id"] in self.unreadable:
             raise LinearError("Linear: relations are not available right now")
         assert a["fields"] == ["id", "relations"]
@@ -269,10 +276,11 @@ class FakeLinear:
 
     def add_issue(self, title: str, *, description: str = "", parent: str | None = None,
                   state: str = "Todo", priority: int = 0, assignee: str | None = None,
-                  milestone: str | None = None, labels: tuple[str, ...] = ()) -> dict:
+                  milestone: str | None = None, labels: tuple[str, ...] = (), in_project: bool = True) -> dict:
         self._issue_create({
             "team": self.teams[0]["id"], "title": title, "description": description,
-            "project": next(iter(self.projects)), "parentId": self.find(parent)["id"] if parent else None,
+            "project": next(iter(self.projects)) if in_project else None,
+            "parentId": self.find(parent)["id"] if parent else None,
             "state": state, "priority": priority,
             "assignee": assignee, "milestone": milestone, "labels": list(labels),
         })
@@ -1860,3 +1868,182 @@ class TestWiring:
         assert result.exit_code == 0, result.output
         assert "project: Shop https://linear.app/acme/project/shop-" in result.output
         assert "issues: 3 (2 Backlog, 1 In Progress)" in result.output
+
+
+# ── a single issue, no project ────────────────────────────────────────
+
+
+def issue_sync(state: StateManager, fake: FakeLinear, reference: str) -> LinearSync:
+    """A sync linked to one issue, listening to the backlog."""
+    sync = make_sync(state, fake)
+    sync.link_issue(reference)
+    return sync
+
+
+class TestSingleIssue:
+    def test_issue_without_sub_issues_is_one_story(self, state, fake) -> None:
+        root = fake.add_issue("Attach images to a page", in_project=False,
+                              description="Images.\n\n## Acceptance criteria\n- Upload works\n- Scan runs")
+        sync = issue_sync(state, fake, root["identifier"])
+        report = sync.pull()
+
+        assert not fake.projects, "no project is needed or created"
+        assert sync.link.project_id == "" and sync.link.issue_identifier == root["identifier"]
+        assert [s.id for s in report.new] == [root["identifier"]]
+        story = stories_by_id(state)[root["identifier"]]
+        assert story.title == "Attach images to a page"
+        assert story.acceptance_criteria == ["Upload works", "Scan runs"]
+
+    def test_link_survives_a_restart(self, state, fake) -> None:
+        root = fake.add_issue("Attach images", in_project=False)
+        issue_sync(state, fake, root["identifier"])
+        link = LinearLink.load(state.linear_link_path)
+        assert link is not None and link.issue_id == root["id"] and link.team_key == "ENG"
+        assert make_sync(state, fake).linked
+
+    @pytest.mark.parametrize("form", ["identifier", "lowercase", "url", "url/title"])
+    def test_link_by_identifier_or_url(self, state, fake, form) -> None:
+        root = fake.add_issue("Attach images", in_project=False)
+        reference = {
+            "identifier": root["identifier"],
+            "lowercase": root["identifier"].lower(),
+            "url": root["url"],
+            "url/title": root["url"] + "/attach-images?x=1",
+        }[form]
+        sync = make_sync(state, fake)
+        sync.link_to(reference)
+        assert sync.link.issue_id == root["id"] and not sync.link.project_id
+
+    def test_unknown_issue_and_wrong_team(self, state, fake) -> None:
+        root = fake.add_issue("Attach images", in_project=False)
+        with pytest.raises(LinearError, match="No Linear issue found"):
+            make_sync(state, fake).link_issue("ENG-999")
+        with pytest.raises(LinearError, match="does not belong to team OPS"):
+            make_sync(state, fake).link_issue(root["identifier"], team_key="OPS")
+        assert not state.linear_link_path.exists()
+
+    def test_single_story_is_implemented_off_the_ticket(self, state, fake) -> None:
+        root = fake.add_issue("Attach images", in_project=False)
+        sync = issue_sync(state, fake, root["identifier"])
+        patcher, implemented = fake_claude()
+        with patcher:
+            ps = run_implement_loop(state, story_id=root["identifier"], cooldown=0, phase1=False, tracker=sync)
+        assert ps.completion_reason == "single_story_done" and implemented == ["Attach images"]
+        assert fake.state_of("Attach images") == "Done"
+        assert "implemented this story" in fake.comments_on("Attach images")[0]
+
+    def test_sub_issues_are_the_work_and_close_the_issue(self, state, fake) -> None:
+        fake.add_issue("Attach images", in_project=False)
+        fake.add_issue("Storage and scan", parent="Attach images", in_project=False)
+        fake.add_issue("Serving", parent="Attach images", in_project=False)
+        fake.add_issue("Token rewrite", parent="Serving", in_project=False)
+        fake.add_issue("Unrelated", in_project=False)
+        sync = issue_sync(state, fake, fake.find("Attach images")["identifier"])
+        sync.pull()
+
+        titles = {s.title for s in state.load_stories()}
+        assert titles == {"Storage and scan", "Token rewrite"}, "containers are not work; nothing outside the issue"
+
+        patcher, implemented = fake_claude()
+        with patcher:
+            ps = run_implement_loop(state, max_iterations=10, cooldown=0, phase1=False, tracker=sync)
+        assert ps.completion_reason == "all_stories_done" and sorted(implemented) == ["Storage and scan", "Token rewrite"]
+        assert fake.state_of("Attach images") == "Done", "the linked issue closes with its last sub-issue"
+        assert fake.state_of("Unrelated") == "Todo" and fake.writes_to("Unrelated") == []
+
+    def test_read_mostly_leaves_the_issue_open(self, state, fake) -> None:
+        fake.add_issue("Attach images", in_project=False)
+        fake.add_issue("Storage and scan", parent="Attach images", in_project=False)
+        sync = issue_sync(state, fake, fake.find("Attach images")["identifier"])
+        sync.set_read_mostly(True)
+        sync.pull()
+        patcher, _ = fake_claude()
+        with patcher:
+            run_implement_loop(state, max_iterations=5, cooldown=0, phase1=False, tracker=sync)
+        assert fake.state_of("Storage and scan") == "In Progress"
+        assert fake.state_of("Attach images") == "Todo"
+
+    def test_new_stories_become_sub_issues_of_the_linked_issue(self, state, fake) -> None:
+        root = fake.add_issue("Attach images", in_project=False)
+        sync = issue_sync(state, fake, root["identifier"])
+        sync.pull()
+        state.append_stories([Story(id="MCP-001", title="Upload tool", content="An MCP tool.", category="MCP")])
+
+        ticket = fake.find("MCP-001: Upload tool")
+        assert ticket["parentId"] == root["id"] and ticket["projectId"] is None
+        assert not fake.projects and sync.link.epics == {}, "no project and no category parent issues"
+
+    def test_push_creates_sub_issues_without_a_project(self, state, fake) -> None:
+        root = fake.add_issue("Attach images", in_project=False)
+        sync = make_sync(state, fake, listen=False)
+        sync.link_issue(root["identifier"])
+        state.append_stories(backlog())
+        report = sync.push()
+
+        assert not fake.projects and not report.project_created and report.epics_created == []
+        assert report.project_name == f"{root['identifier']}: Attach images"
+        assert {fake.find(s)["parentId"] for s in ("DB-001", "API-001", "API-002")} == {root["id"]}
+        assert report.relations_created == 3
+        assert sync.push().issues_created == [], "idempotent"
+
+        # The linked issue now has sub-issues: it is their container, not a story of its own.
+        sync.pull()
+        assert root["identifier"] not in stories_by_id(state)
+
+    def test_milestone_scope_needs_a_project(self, state, fake) -> None:
+        root = fake.add_issue("Attach images", in_project=False)
+        sync = issue_sync(state, fake, root["identifier"])
+        with pytest.raises(LinearError, match="milestone scope needs a project"):
+            sync.set_scope(milestone="Base work")
+        sync.set_scope(label="repo:shop")
+        assert sync.scope_text() == "label 'repo:shop'"
+
+    def test_sub_issue_moved_elsewhere_is_dropped(self, state, fake) -> None:
+        fake.add_issue("Attach images", in_project=False)
+        fake.add_issue("Storage and scan", parent="Attach images", in_project=False)
+        fake.add_issue("Serving", parent="Attach images", in_project=False)
+        sync = issue_sync(state, fake, fake.find("Attach images")["identifier"])
+        sync.pull()
+        fake.find("Serving")["parentId"] = None
+        report = sync.pull()
+        reason = next(r for sid, old, new, r in report.status_changes if new == "skipped")
+        assert reason == f"Issue is no longer in Linear issue {sync.link.issue_identifier}"
+
+    def test_cli_link_and_status(self, state, fake) -> None:
+        log_in()
+        root = fake.add_issue("Attach images", in_project=False)
+        cli = ["--project-dir", str(state.project_dir), "linear"]
+        with patch("pralph.cli.LinearClient", lambda oauth: LinearClient(oauth=oauth, transport=fake)):
+            result = CliRunner().invoke(main, [*cli, "link", root["url"]])
+            assert result.exit_code == 0, result.output
+            assert f"issue {root['identifier']}: Attach images (ENG)" in result.output
+            assert "1 issues: 1 new" in result.output
+            status = CliRunner().invoke(main, [*cli, "status"])
+            assert f"issue: {root['identifier']}: Attach images" in status.output
+            scope = CliRunner().invoke(main, [*cli, "scope"])
+            assert "scope: the issue and its sub-issues" in scope.output
+
+    def test_cli_implement_story_id_links_the_issue(self, state, fake) -> None:
+        log_in()
+        root = fake.add_issue("Attach images", in_project=False)
+        client = lambda oauth: LinearClient(oauth=oauth, transport=fake)  # noqa: E731
+        patcher, implemented = fake_claude()
+        with patch("pralph.cli.LinearClient", client), patch("pralph.linear_sync.LinearClient", client), patcher:
+            result = CliRunner().invoke(main, [
+                "--project-dir", str(state.project_dir), "--cooldown", "0",
+                "implement", "--story-id", root["identifier"], "--no-phase1",
+            ])
+        assert result.exit_code == 0, result.output
+        assert f"linked to Linear issue {root['identifier']}" in result.output
+        assert implemented == ["Attach images"] and fake.state_of("Attach images") == "Done"
+
+    def test_cli_implement_does_not_link_a_local_story_or_without_login(self, state, fake) -> None:
+        state.append_stories([Story(id="DB-001", title="Schema", content="A schema.")])
+        cli = ["--project-dir", str(state.project_dir), "--cooldown", "0", "implement", "--no-phase1"]
+        patcher, implemented = fake_claude()
+        with patcher:
+            local = CliRunner().invoke(main, [*cli, "--story-id", "DB-001"])
+            assert local.exit_code == 0, local.output
+            assert implemented == ["Schema"]
+            CliRunner().invoke(main, [*cli, "--story-id", "ENG-7"])  # an issue, but nobody is logged in
+        assert not state.linear_link_path.exists() and fake.calls == []

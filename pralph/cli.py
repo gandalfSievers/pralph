@@ -77,6 +77,32 @@ def _resolve_story_ref(state: StateManager, story_id: str) -> str:
     return story_id
 
 
+def _link_issue_for(ctx: click.Context, story_id: str | None, use_linear: bool | None) -> None:
+    """Link an unlinked checkout to the Linear issue that ``--story-id`` names.
+
+    ``pralph implement --story-id ENG-123`` then works straight off the ticket,
+    with no project and no 'pralph linear link' first. Only when the checkout
+    is not linked yet, Linear is not switched off, the ID is an issue
+    identifier that no local story has, and there is a Linear login.
+    """
+    if not story_id or use_linear is False or not linear_sync.issue_reference(story_id):
+        return
+    state = StateManager(ctx.obj["project_dir"])
+    if linear_sync.LinearLink.load(state.linear_link_path) is not None:
+        return
+    if any(s.id.upper() == story_id.upper() for s in state.load_stories()):
+        return
+    oauth = linear_oauth.stored_login(state.home_dir)
+    if oauth is None:
+        return
+    sync = linear_sync.LinearSync(state, LinearClient(oauth=oauth))
+    try:
+        sync.link_issue(story_id)
+    except LinearError as e:
+        raise click.ClickException(str(e))
+    click.echo(f"  linked to Linear {sync.link.describe()}")
+
+
 class OrderedGroup(click.Group):
     """Click group that shows commands in defined order with section headers."""
 
@@ -458,12 +484,15 @@ def refine(ctx, instruction, prompt, story_ids, id_pattern):
 @click.option("--review/--no-review", default=True, help="Run reviewer after each implementation")
 @click.option("--compound/--no-compound", default=False, help="Capture learnings after each story (compound learning)")
 @click.option("--prompt", default=None, help="Guidance for implementation (e.g. 'use FastAPI', 'use MCP for DB access')")
-@click.option("--linear/--no-linear", "use_linear", default=None, help="Work off the linked Linear project [default: on when linked]")
+@click.option("--linear/--no-linear", "use_linear", default=None,
+              help="Work off the linked Linear project or issue [default: on when linked; "
+                   "--story-id ENG-123 links an unlinked checkout to that issue]")
 @click.option("--wait/--no-wait", default=True, help="With a branch per story: wait for open pull requests to be merged when nothing else can be worked on")
 @click.option("--reset", is_flag=True, help="Reset phase state and start fresh")
 @click.pass_context
 def implement(ctx, story_id, phase1, review, compound, prompt, use_linear, wait, reset):
     """Phase 3: Implement stories from backlog."""
+    _link_issue_for(ctx, story_id, use_linear)
     linear_mode = {None: "auto", True: "required", False: "off"}[use_linear]
     if linear_mode == "auto" and linear_sync.LinearLink.load(
         StateManager(ctx.obj["project_dir"]).linear_link_path
@@ -486,7 +515,7 @@ def implement(ctx, story_id, phase1, review, compound, prompt, use_linear, wait,
         domains = state.detect_domains()
         click.echo(f"  global: on (domains: {', '.join(domains) or 'none detected'})")
     if tracker is not None:
-        click.echo(f"  linear: {tracker.link.project_name} ({tracker.link.team_key}) {tracker.link.project_url}")
+        click.echo(f"  linear: {tracker.link.describe()}")
         if tracker.link.scope:
             click.echo(f"  linear scope: {tracker.scope_text()}")
         if tracker.link.read_mostly:
@@ -886,7 +915,7 @@ def _scope_options(fn):
 
 @main.group(cls=click.Group)
 def linear():
-    """Run the plan as a Linear project (push, pull, link, scope, status, oauth)."""
+    """Run the plan as a Linear project, or off one issue (push, pull, link, scope, status, oauth)."""
 
 
 @linear.command("push")
@@ -911,8 +940,11 @@ def linear_push(ctx, team, project_name, dry_run):
         raise click.ClickException(str(e))
 
     verb = "would create" if dry_run else "created"
-    project_note = f" ({verb})" if report.project_created else " (existing)"
-    click.echo(f"  project: {report.project_name}{project_note} {report.project_url}")
+    if sync.link.issue_id:
+        click.echo(f"  issue: {report.project_name} {report.project_url}")
+    else:
+        project_note = f" ({verb})" if report.project_created else " (existing)"
+        click.echo(f"  project: {report.project_name}{project_note} {report.project_url}")
     if report.epics_created:
         click.echo(f"  parent issues {verb}: {', '.join(report.epics_created)}")
     for story_id, identifier in report.issues_created:
@@ -921,13 +953,13 @@ def linear_push(ctx, team, project_name, dry_run):
                f" ({report.already_linked} stories already in Linear)")
     if not dry_run:
         click.echo(click.style("  Next:", dim=True) + click.style(" pralph implement", fg='cyan')
-                   + click.style(" now works off the Linear project", dim=True))
+                   + click.style(f" now works off {sync.link.home()}", dim=True))
 
 
 @linear.command("pull")
 @click.pass_context
 def linear_pull(ctx):
-    """Refresh the backlog from the Linear project (implement does this itself)."""
+    """Refresh the backlog from the linked Linear project or issue (implement does this itself)."""
     state, sync = _linear_sync(ctx)
     click.echo("pralph linear pull")
     try:
@@ -938,16 +970,20 @@ def linear_pull(ctx):
 
 
 @linear.command("link")
-@click.argument("project")
+@click.argument("project", metavar="PROJECT_OR_ISSUE")
 @click.option("--team", default=None, help="Linear team key, if the project belongs to several teams")
 @_scope_options
 @click.option("--read-mostly", is_flag=True,
               help="Only comment and move issues to In Progress: never close or cancel them, never create issues")
 @click.pass_context
 def linear_link(ctx, project, team, milestone, assignee, label, read_mostly):
-    """Attach this checkout to an existing Linear project (URL, ID or name).
+    """Attach this checkout to a Linear project (URL, ID or name) or a single issue (ENG-123 or its URL).
 
     Use this on a fresh clone: the backlog is rebuilt from the tickets.
+
+    Linked to an issue, that issue is the work — or its sub-issues are, once
+    it has some — and stories added later become sub-issues of it. No project
+    is needed.
 
     If the project is shared with other repositories or other people, scope
     the link with --milestone, --assignee and/or --label: only matching issues
@@ -959,12 +995,12 @@ def linear_link(ctx, project, team, milestone, assignee, label, read_mostly):
     state, sync = _linear_sync(ctx)
     if sync.linked:
         raise click.ClickException(
-            f"Already linked to {sync.link.project_name} — remove {state.linear_link_path} to link elsewhere"
+            f"Already linked to {sync.link.describe()} — remove {state.linear_link_path} to link elsewhere"
         )
     click.echo("pralph linear link")
     try:
-        sync.link_project(project, team_key=team)
-        click.echo(f"  project: {sync.link.project_name} ({sync.link.team_key}) {sync.link.project_url}")
+        sync.link_to(project, team_key=team)
+        click.echo(f"  {sync.link.describe()}")
         if milestone or assignee or label:
             try:
                 sync.set_scope(milestone=milestone, assignee=assignee, label=label)
@@ -1009,10 +1045,11 @@ def linear_scope(ctx, milestone, assignee, label, clear, read_mostly):
     changing = changing_scope or read_mostly is not None
     state, sync = _linear_sync(ctx, need_login=changing)
     if not sync.linked:
-        raise click.ClickException("Not linked to a Linear project. Run 'pralph linear push' or 'pralph linear link'.")
+        raise click.ClickException("Not linked to Linear. Run 'pralph linear push' or 'pralph linear link'.")
 
     def show() -> None:
-        click.echo(f"  scope: {sync.scope_text() or 'the whole project'}")
+        everything = "the issue and its sub-issues" if sync.link.issue_id else "the whole project"
+        click.echo(f"  scope: {sync.scope_text() or everything}")
         click.echo(f"  mode: {_READ_MOSTLY if sync.link.read_mostly else 'read-write'}")
 
     if not changing:
@@ -1093,9 +1130,12 @@ def linear_status(ctx):
     state, sync = _linear_sync(ctx, need_login=False)
     click.echo(f"  auth: {_linear_auth_text(state)}")
     if not sync.linked:
-        click.echo("Not linked to a Linear project. Run 'pralph linear push' or 'pralph linear link'.")
+        click.echo("Not linked to Linear. Run 'pralph linear push' or 'pralph linear link'.")
         return
-    click.echo(f"  project: {sync.link.project_name} {sync.link.project_url}")
+    if sync.link.issue_id:
+        click.echo(f"  issue: {sync.link.issue_identifier}: {sync.link.issue_title} {sync.link.issue_url}")
+    else:
+        click.echo(f"  project: {sync.link.project_name} {sync.link.project_url}")
     click.echo(f"  team: {sync.link.team_key}")
     if sync.link.scope:
         click.echo(f"  scope: {sync.scope_text()}")
