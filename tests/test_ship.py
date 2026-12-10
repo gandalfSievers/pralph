@@ -139,6 +139,7 @@ class GitHub:
         self.pulls: dict[str, dict] = {}
         self.comments: dict[str, list[dict]] = {}
         self.calls: list[list[str]] = []
+        self.merge_fails = False
 
     def pull(self, url: str) -> dict:
         return self.pulls.setdefault(url, {"url": url, "state": "OPEN", "reviews": []})
@@ -152,6 +153,12 @@ class GitHub:
             if pr is None:
                 return subprocess.CompletedProcess(cmd, 1, "", "no pull requests found")
             return subprocess.CompletedProcess(cmd, 0, json.dumps(pr), "")
+        if cmd[1:3] == ["pr", "merge"]:
+            pr = self.pulls[cmd[3]]
+            if self.merge_fails:
+                return subprocess.CompletedProcess(cmd, 1, "", "Pull request is not mergeable")
+            pr.update(state="MERGED", merged_with=cmd[4])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[1] == "api":
             number = cmd[2].split("/")[4]
             url = next(u for u in self.pulls if u.endswith(f"/pull/{number}"))
@@ -742,6 +749,185 @@ def test_without_a_review_bot_its_comments_are_only_comments(repo, github) -> No
     state, claude, url = shipped(repo, github, two_stories()[:1])
     bot_says(github, url, "Score: 2/10", "2026-01-02T10:00:00Z")
     assert ship_lib.Flow(state).refresh() == [] and status(state, "DB-001") == StoryStatus.shipped
+
+
+def with_auto_merge(state: StateManager, value) -> None:
+    cfg = state.state_dir / "config.json"
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "auto_merge": value}))
+
+
+def ready_to_merge(github: GitHub, url: str, bot: str | None = "Score: 10/10") -> None:
+    """Green, approved by kim, and (unless ``bot`` is None) the bot's review of the last push."""
+    github.pull(url).update(mergeStateStatus="CLEAN", commits=[{"committedDate": "2026-01-02T09:00:00Z"}])
+    github.pull(url)["reviews"] = [{"author": {"login": "kim"}, "state": "APPROVED", "submittedAt": "2026-01-02T09:30:00Z"}]
+    if bot is not None:
+        bot_says(github, url, f"Looks good.\n\n### {bot}", "2026-01-02T10:00:00Z")
+
+
+def refresh(state: StateManager) -> list:
+    return ship_lib.Flow(state, echo=lambda _: None).refresh()
+
+
+def merged(github: GitHub, url: str) -> bool:
+    return github.pull(url)["state"] == "MERGED"
+
+
+def test_an_approved_pull_request_is_merged_without_a_review_bot(repo, github, capsys) -> None:
+    state, claude, url = shipped(repo, github)
+    with_auto_merge(state, True)
+    ready_to_merge(github, url, bot=None)
+    run(state, claude)
+
+    assert github.pull(url)["merged_with"] == "--squash"
+    assert status(state, "DB-001") == StoryStatus.merged
+    assert ("implement", "API-001") in claude.calls, "the merge frees the dependent story at once"
+    out = capsys.readouterr().out
+    assert f"DB-001: approved by 1 person — merging {url}" in out
+    assert f"DB-001: shipped → merged (Pull request merged by pralph: {url})" in out
+
+
+def test_with_a_review_bot_its_pass_mark_is_needed_too(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    with_auto_merge(state, True)
+    ready_to_merge(github, url, bot=None)
+    assert refresh(state) == [] and not merged(github, url), "the bot has not reviewed it yet"
+
+    bot_says(github, url, "### Score: 10/10", "2026-01-02T10:00:00Z")
+    refresh(state)
+    assert merged(github, url)
+
+
+def test_the_review_bot_can_be_left_out_of_it(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    with_auto_merge(state, {"require_bot": False})
+    ready_to_merge(github, url, bot=None)
+    refresh(state)
+    assert merged(github, url)
+
+
+@pytest.mark.parametrize("config, verdict, merges", [
+    ({"min_score": 9}, "Score: 9/10", True),                 # 9 or more
+    ({"min_score": 9}, "Score: 8.5/10", False),
+    ({"min_score": 9.5}, "Score: 9/10", False),
+    ({"min_score": 9}, "Score: 19/20", True),                # 9.5 out of 10
+    ({"min_score": 9, "score_pattern": r"rating: (\d)/(\d)"}, "Overall rating: 4/5", False),  # scaled: 8/10
+    ({"min_score": 4, "score_pattern": r"(\d) stars"}, "4 stars", True),                 # no maximum: as is
+    ({"min_score": 9}, "LGTM", False),                       # no score at all
+    ({"min_score": 9, "enabled": False}, "Score: 10/10", False),
+])
+def test_a_score_can_stand_in_for_the_pass_mark(repo, github, config, verdict, merges) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    with_auto_merge(state, config)
+    ready_to_merge(github, url, verdict)
+    refresh(state)
+    assert merged(github, url) is merges
+
+
+def test_a_score_below_the_pass_mark_but_good_enough_is_merged_not_reworked(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    with_auto_merge(state, {"min_score": 9})
+    ready_to_merge(github, url, "Score: 9/10")
+    run(state, claude)
+    assert status(state, "DB-001") == StoryStatus.merged and claude.calls.count(("implement", "DB-001")) == 1
+
+
+@pytest.mark.parametrize("approvals, merges", [(1, True), (2, False), (0, True)])
+def test_the_number_of_approvals_is_configurable(repo, github, approvals, merges) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    with_auto_merge(state, {"min_approvals": approvals})
+    ready_to_merge(github, url)
+    if approvals == 0:
+        github.pull(url)["reviews"] = []
+    refresh(state)
+    assert merged(github, url) is merges
+
+
+def test_the_merge_method_is_configurable(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_auto_merge(state, {"method": "rebase"})
+    ready_to_merge(github, url, bot=None)
+    refresh(state)
+    assert github.pull(url)["merged_with"] == "--rebase"
+
+
+@pytest.mark.parametrize("change", [
+    {"reviewDecision": "REVIEW_REQUIRED"},
+    {"reviewDecision": "CHANGES_REQUESTED"},
+    {"mergeStateStatus": "BLOCKED"},
+    {"mergeStateStatus": "UNSTABLE"},                          # checks not green
+    {"mergeStateStatus": "DRAFT"},
+    {"commits": [{"committedDate": "2026-01-02T11:00:00Z"}]},  # pushed after the bot's review
+    {"reviews": [{"author": {"login": "kim"}, "state": "APPROVED", "submittedAt": "2026-01-02T09:30:00Z"},
+                 {"author": {"login": "lee"}, "state": "CHANGES_REQUESTED", "submittedAt": "2026-01-02T08:00:00Z"}]},
+    {"reviews": [{"author": {"login": "kim"}, "state": "APPROVED", "submittedAt": "2026-01-02T09:30:00Z"},
+                 {"author": {"login": "kim"}, "state": "DISMISSED", "submittedAt": "2026-01-02T09:40:00Z"}]},
+    {"reviews": [{"author": {"login": "review-bot"}, "state": "APPROVED", "submittedAt": "2026-01-02T09:30:00Z"}]},
+])
+def test_only_a_clean_approved_and_passed_pull_request_is_merged(repo, github, change) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    with_auto_merge(state, True)
+    ready_to_merge(github, url)
+    github.pull(url).update(change)
+    refresh(state)
+    assert not merged(github, url) and not any(c[1:3] == ["pr", "merge"] for c in github.calls)
+
+
+def test_a_reviewer_who_approves_after_asking_for_changes_counts(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_auto_merge(state, True)
+    ready_to_merge(github, url, bot=None)
+    github.pull(url)["reviews"].insert(0, {"author": {"login": "kim"}, "state": "CHANGES_REQUESTED",
+                                           "submittedAt": "2026-01-02T08:00:00Z"})
+    # That request was turned into rework already.
+    state.update_story("DB-001", lambda s: s.metadata["git"].update(pr_feedback_at="2026-01-02T08:00:00Z"))
+    refresh(state)
+    assert merged(github, url)
+
+
+def test_without_auto_merge_an_approved_pull_request_is_left_to_people(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    ready_to_merge(github, url)
+    assert refresh(state) == [] and not merged(github, url)
+
+
+@pytest.mark.parametrize("config, bot, warning", [
+    ({"require_bot": True}, False, "no review_bot is configured"),
+    ({"min_approvals": 0, "require_bot": False}, True, "would merge anything"),
+])
+def test_auto_merge_that_cannot_work_says_so(repo, github, capsys, config, bot, warning) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    if bot:
+        with_review_bot(state)
+    with_auto_merge(state, config)
+    ready_to_merge(github, url)
+    assert ship_lib.Flow(state).refresh() == [] and not merged(github, url)
+    assert warning in capsys.readouterr().out
+
+
+def test_a_failed_merge_leaves_the_story_shipped(repo, github, capsys) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_auto_merge(state, True)
+    ready_to_merge(github, url, bot=None)
+    github.merge_fails = True
+    assert ship_lib.Flow(state).refresh() == [] and status(state, "DB-001") == StoryStatus.shipped
+    assert "gh pr merge failed: Pull request is not mergeable" in capsys.readouterr().out
+
+
+def test_review_score() -> None:
+    assert ship_lib.review_score("### Score: 9.5/10") == 9.5
+    assert ship_lib.review_score("Tests 3/4 pass. Overall score - 8 / 10") == 8
+    assert ship_lib.review_score("Fixed 3/4 findings") == 7.5
+    assert ship_lib.review_score("No numbers here") is None
+    assert ship_lib.review_score("Score: 12/10, then 9/10") == 9
+    assert ship_lib.review_score("Grade: B, 87%", re.compile(r"(\d+)%")) == 87
+    assert ship_lib.review_score("3 of 4", re.compile(r"(\d) of (\d)")) == 7.5
 
 
 def test_a_conflicting_pull_request_is_rebased_by_the_ship_step(repo, github, capsys) -> None:

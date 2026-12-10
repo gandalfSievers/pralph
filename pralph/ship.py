@@ -22,6 +22,10 @@ commit a new branch started from), ``worktree`` (if it has one), ``pr_url``,
 ``ship_error`` / ``ship_error_at`` (why the last ship step opened no pull request),
 ``rebase_onto`` (the base the ship step is to rebase a conflicting pull request onto)
 and ``rebased_onto`` (the base head of the last rebase, so it is not tried twice).
+
+With ``auto_merge`` configured, pralph merges a clean pull request itself once
+enough people approved it and, if a review bot is part of the deal, the bot
+passed (or scored high enough) its last push.
 """
 
 from __future__ import annotations
@@ -44,6 +48,8 @@ DEFAULT_SHIP_TOOLS = "Read,Glob,Grep,Bash"
 DEFAULT_SHIP_TIMEOUT = 3600   # a ship step may run its own review rounds
 DEFAULT_POLL_INTERVAL = 300   # seconds between looks at the open pull requests
 DEFAULT_REVIEW_BOT_ROUNDS = 3  # reworks for the review bot per story, before it is left to people
+DEFAULT_MERGE_METHOD = "squash"
+MERGE_METHODS = ("squash", "merge", "rebase")
 
 # Dependencies that will never bring code: nothing to wait for.
 _NO_CODE = (StoryStatus.skipped, StoryStatus.duplicate, StoryStatus.external)
@@ -51,6 +57,9 @@ _UNFINISHED = (StoryStatus.pending, StoryStatus.in_progress, StoryStatus.rework,
 
 PR_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+/(?:pull|merge_requests)/\d+")
 _GITHUB_PR_RE = re.compile(r"^https?://([^/]+)/([^/]+)/([^/]+)/pull/(\d+)")
+# A score in a review: "Score: 9.5/10", "score 9 / 10", or else the first "N/M" at all.
+_LABELLED_SCORE_RE = re.compile(r"score\W{0,5}(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_SCORE_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)(?![\d.])")
 
 
 class GitError(Exception):
@@ -70,6 +79,25 @@ class Settings:
     ship_timeout: int = DEFAULT_SHIP_TIMEOUT
     poll_interval: int = DEFAULT_POLL_INTERVAL
     review_bot: ReviewBot | None = None
+    auto_merge: AutoMerge | None = None
+
+
+@dataclass
+class AutoMerge:
+    """When pralph merges a pull request itself.
+
+    Always: GitHub reports it clean (no draft, no conflict, checks green),
+    nobody's last review asks for changes, and at least ``min_approvals``
+    people approved it. With ``require_bot`` also the review bot's newest
+    comment on the last push: its ``passes_with`` mark, or — with
+    ``min_score`` — a score of at least that, read with ``score_pattern``.
+    """
+
+    method: str = DEFAULT_MERGE_METHOD
+    min_approvals: int = 1
+    require_bot: bool = False
+    min_score: float | None = None
+    score_pattern: re.Pattern | None = None   # None = "Score: 9/10", else any N/M
 
 
 @dataclass
@@ -107,6 +135,7 @@ def load_settings(state: StateManager) -> Settings:
             worktree_dir = state.project_dir / worktree_dir
         worktree_dir = worktree_dir.resolve()
 
+    bot = _review_bot(state.get_config("review_bot", None))
     return Settings(
         branches=bool(prompt or worktree_dir or state.get_config("branch_per_story", False)),
         base=str(state.get_config("base_branch", "") or "").strip(),
@@ -115,8 +144,73 @@ def load_settings(state: StateManager) -> Settings:
         ship_tools=tools,
         ship_timeout=_positive(state.get_config("ship_timeout", None), DEFAULT_SHIP_TIMEOUT),
         poll_interval=_positive(state.get_config("merge_poll_interval", None), DEFAULT_POLL_INTERVAL),
-        review_bot=_review_bot(state.get_config("review_bot", None)),
+        review_bot=bot,
+        auto_merge=_auto_merge(state.get_config("auto_merge", None), bot),
     )
+
+
+def _auto_merge(raw, bot: ReviewBot | None) -> AutoMerge | None:
+    """``true`` or an object (see ``AutoMerge``); anything else is off."""
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict) or raw.get("enabled") is False:
+        return None
+    method = str(raw.get("method") or DEFAULT_MERGE_METHOD).strip().lower()
+    try:
+        approvals = max(0, int(raw.get("min_approvals", 1)))
+    except (TypeError, ValueError):
+        approvals = 1
+    try:
+        min_score = float(raw["min_score"]) if raw.get("min_score") is not None else None
+    except (TypeError, ValueError):
+        min_score = None
+    try:
+        pattern = re.compile(raw["score_pattern"], re.IGNORECASE) if raw.get("score_pattern") else None
+    except (re.error, TypeError):
+        pattern = None
+    require_bot = raw.get("require_bot")
+    return AutoMerge(
+        method=method if method in MERGE_METHODS else DEFAULT_MERGE_METHOD,
+        min_approvals=approvals,
+        require_bot=bool(bot is not None if require_bot is None else require_bot),
+        min_score=min_score,
+        score_pattern=pattern,
+    )
+
+
+def review_score(text: str, pattern: re.Pattern | None = None) -> float | None:
+    """The score a review gives.
+
+    By default out of 10: the first labelled one ("Score: 9/10"), else the
+    first N/M. With ``pattern``: its first match, group 1 the score and, if
+    the pattern has a second group, group 2 the maximum (scaled to 10).
+    """
+    if pattern is not None:
+        match = pattern.search(text or "")
+        if not match or not match.groups():
+            return None
+        try:
+            got = float(match.group(1))
+            out_of = float(match.group(2)) if pattern.groups >= 2 and match.group(2) else None
+        except (TypeError, ValueError):
+            return None
+        return got * 10 / out_of if out_of else got
+    for default in (_LABELLED_SCORE_RE, _SCORE_RE):
+        for got, out_of in default.findall(text or ""):
+            if float(out_of) > 0 and float(got) <= float(out_of):
+                return float(got) * 10 / float(out_of)
+    return None
+
+
+def merge_condition(merge: AutoMerge, bot: ReviewBot | None) -> str:
+    """When auto_merge merges, in words: "approved by 1 person and passed by review-bot"."""
+    parts = []
+    if merge.min_approvals:
+        parts.append(f"approved by {merge.min_approvals} {'person' if merge.min_approvals == 1 else 'people'}")
+    if merge.require_bot and bot is not None:
+        mark = f"a score of {merge.min_score:g} or more" if merge.min_score is not None else f"`{bot.passes_with}`"
+        parts.append(f"given {mark} by {bot.author}")
+    return " and ".join(parts) or "never"
 
 
 def _review_bot(raw) -> ReviewBot | None:
@@ -255,6 +349,9 @@ class Flow:
             return ""
         where = f", worktrees in {self.settings.worktree_dir}" if self.settings.worktree_dir else ""
         ship = "ship step: .pralph/ship.md" if self.ships else "no ship step — merging is up to you"
+        merge = self.settings.auto_merge
+        if self.ships and merge is not None:
+            ship += f"; merges pull requests itself once {merge_condition(merge, self.settings.review_bot)}"
         return f"a branch per story{where}; {ship}"
 
     def _warn(self, key: str, message: str) -> None:
@@ -625,6 +722,69 @@ class Flow:
         ])
         return text + "\n", str(newest["createdAt"]), {**info, "review_bot_rounds": rounds + 1}
 
+    def _approvals(self, pr: dict) -> int | None:
+        """How many people approved the pull request; None while someone's last word asks for changes."""
+        if pr.get("reviewDecision") in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
+            return None
+        bot = self.settings.review_bot.author if self.settings.review_bot else ""
+        last: dict[str, str] = {}
+        for review in sorted((r for r in pr.get("reviews") or [] if isinstance(r, dict)),
+                             key=lambda r: str(r.get("submittedAt") or "")):
+            who = (review.get("author") or {}).get("login") or ""
+            if who != bot and review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                last[who] = review["state"]
+        if "CHANGES_REQUESTED" in last.values():
+            return None
+        return sum(1 for state in last.values() if state == "APPROVED")
+
+    def _bot_passed(self, story: Story, pr: dict, pr_url: str, merge: AutoMerge) -> bool:
+        """The review bot's newest comment on the last push passes it: its mark, or a high enough score."""
+        bot = self.settings.review_bot
+        assert bot is not None
+        commits = [c for c in pr.get("commits") or [] if isinstance(c, dict)]
+        pushed = max((str(c.get("committedDate") or "") for c in commits), default="")
+        verdicts = [c for c in pr.get("comments") or [] if isinstance(c, dict)
+                    and (c.get("author") or {}).get("login") == bot.author and str(c.get("createdAt") or "") > pushed]
+        if not verdicts:
+            return False  # the bot has not reviewed the last push yet
+        body = str(max(verdicts, key=lambda c: str(c["createdAt"])).get("body") or "")
+        if merge.min_score is None:
+            return bot.passes_with in body
+        score = review_score(body, merge.score_pattern)
+        if score is None:
+            self._warn(f"merge-no-score:{story.id}", f"{story.id}: no score in {bot.author}'s review of {pr_url} — not merged")
+            return False
+        return score >= merge.min_score
+
+    def _merge_ready(self, story: Story, pr: dict, pr_url: str) -> bool:
+        """auto_merge is on and every condition of it holds (see ``AutoMerge``)."""
+        merge = self.settings.auto_merge
+        if merge is None:
+            return False
+        if merge.require_bot and self.settings.review_bot is None:
+            self._warn("merge-no-bot", "auto_merge requires the review bot, but no review_bot is configured — merging is up to you")
+            return False
+        if not merge.require_bot and merge.min_approvals == 0:
+            self._warn("merge-no-check", "auto_merge with no approvals and no review bot would merge anything — merging is up to you")
+            return False
+        if pr.get("mergeStateStatus") != "CLEAN":
+            return False  # draft, conflicting, behind, checks not green, or blocked by the branch rules
+        approvals = self._approvals(pr)
+        if approvals is None or approvals < merge.min_approvals:
+            return False
+        return not merge.require_bot or self._bot_passed(story, pr, pr_url, merge)
+
+    def _merge(self, story: Story, pr_url: str) -> bool:
+        """Merge the pull request; True once GitHub says it is merged."""
+        merge = self.settings.auto_merge
+        assert merge is not None
+        self._echo(click.style(f"  [git] {story.id}: {merge_condition(merge, self.settings.review_bot)} — merging {pr_url}",
+                               fg="cyan"))
+        if self._gh(["pr", "merge", pr_url, f"--{merge.method}"], self.root) is None:
+            return False
+        pr = self._gh_json(["pr", "view", pr_url, "--json", "state"], self.root)
+        return isinstance(pr, dict) and pr.get("state") == "MERGED"
+
     def _branch_merged(self, info: dict) -> bool:
         """Is everything on the story's branch in the base branch (also after a squash merge)?"""
         branch = info.get("branch") or ""
@@ -681,7 +841,8 @@ class Flow:
                 continue
             if story.status == StoryStatus.shipped and pr_url:
                 pr = self._gh_json(
-                    ["pr", "view", pr_url, "--json", "state,reviews,comments,url,mergeable,baseRefName,baseRefOid"], self.root)
+                    ["pr", "view", pr_url, "--json", "state,reviews,comments,url,mergeable,baseRefName,baseRefOid"
+                     + (",reviewDecision,mergeStateStatus,commits" if self.settings.auto_merge else "")], self.root)
                 if isinstance(pr, dict):
                     if pr.get("state") == "MERGED":
                         mark(story, StoryStatus.merged, f"Pull request merged: {pr_url}", pr_url=pr_url)
@@ -693,6 +854,12 @@ class Flow:
                         since = str(info.get("pr_feedback_at") or "")
                         feedback, newest = self._requested_changes(pr, pr_url, since)
                         note = f"Changes requested on {pr_url}"
+                        if not feedback and self._merge_ready(story, pr, pr_url):
+                            # Meets auto_merge (with min_score possibly below the bot's pass mark): merged, not reworked.
+                            if self._merge(story, pr_url):
+                                mark(story, StoryStatus.merged, f"Pull request merged by pralph: {pr_url}", pr_url=pr_url)
+                                self._retire(story)
+                            continue
                         if not feedback:
                             feedback, newest, info = self._bot_verdict(story, pr, pr_url, since, info)
                             note = f"The review bot did not pass {pr_url}"
