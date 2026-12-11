@@ -140,6 +140,7 @@ class GitHub:
         self.comments: dict[str, list[dict]] = {}
         self.calls: list[list[str]] = []
         self.merge_fails = False
+        self.job_logs: dict[str, str] = {}
 
     def pull(self, url: str) -> dict:
         return self.pulls.setdefault(url, {"url": url, "state": "OPEN", "reviews": []})
@@ -159,6 +160,8 @@ class GitHub:
                 return subprocess.CompletedProcess(cmd, 1, "", "Pull request is not mergeable")
             pr.update(state="MERGED", merged_with=cmd[4])
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1:3] == ["run", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, self.job_logs.get(cmd[cmd.index("--job") + 1], ""), "")
         if cmd[1] == "api":
             number = cmd[2].split("/")[4]
             url = next(u for u in self.pulls if u.endswith(f"/pull/{number}"))
@@ -749,6 +752,88 @@ def test_without_a_review_bot_its_comments_are_only_comments(repo, github) -> No
     state, claude, url = shipped(repo, github, two_stories()[:1])
     bot_says(github, url, "Score: 2/10", "2026-01-02T10:00:00Z")
     assert ship_lib.Flow(state).refresh() == [] and status(state, "DB-001") == StoryStatus.shipped
+
+
+def checks_ran(github: GitHub, url: str, head: str, *checks: dict) -> None:
+    github.pull(url).update(headRefOid=head, statusCheckRollup=list(checks))
+
+
+def check(name: str, conclusion: str, job: str = "") -> dict:
+    details = f"https://github.com/acme/shop/actions/runs/7/job/{job}" if job else "https://ci.example/build/1"
+    return {"__typename": "CheckRun", "name": name, "status": "COMPLETED" if conclusion else "IN_PROGRESS",
+            "conclusion": conclusion, "detailsUrl": details}
+
+
+def test_a_failing_check_sends_the_story_back_with_its_log(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    github.job_logs["42"] = "\n".join(f"line {n}" for n in range(200)) + "\n** (Mix) format check failed"
+    checks_ran(github, url, "a" * 40, check("Lint", "FAILURE", job="42"), check("Test", "SUCCESS", job="43"))
+    run(state, claude)
+
+    assert claude.calls[-3:] == [("implement", "DB-001"), ("review", "DB-001"), ("ship", "DB-001")]
+    rework = claude.prompts[("implement", "DB-001")]
+    assert "**Lint** (failure)" in rework and "format check failed" in rework
+    assert "line 199" in rework and "line 50\n" not in rework, "only the tail of the log"
+    assert "**Test**" not in rework
+    assert status(state, "DB-001") == StoryStatus.shipped
+
+    before = len(claude.calls)
+    run(state, claude)
+    assert len(claude.calls) == before, "the same head is not sent back twice"
+
+    checks_ran(github, url, "b" * 40, check("Lint", "FAILURE", job="44"))
+    run(state, claude)
+    assert len(claude.calls) == before + 3, "a new push that fails again is sent back again"
+
+
+def test_checks_that_pass_or_still_run_change_nothing(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    checks_ran(github, url, "a" * 40, check("Lint", "SUCCESS"), check("Test", ""), check("Docs", "SKIPPED"),
+               {"__typename": "StatusContext", "context": "deploy", "state": "PENDING"})
+    assert ship_lib.Flow(state).refresh() == [] and status(state, "DB-001") == StoryStatus.shipped
+
+
+def test_a_failed_commit_status_counts_as_a_failing_check(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    checks_ran(github, url, "a" * 40,
+               {"__typename": "StatusContext", "context": "buildkite", "state": "ERROR", "targetUrl": "https://bk/1"})
+    [(story_id, _, new, note)] = ship_lib.Flow(state).refresh()
+    assert (story_id, new) == ("DB-001", StoryStatus.rework.value) and note == f"Checks failed on {url}"
+    assert "**buildkite** (error) https://bk/1" in state.read_review_feedback("DB-001")
+
+
+def test_failing_checks_get_at_most_their_rounds(repo, github, capsys) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    for n in range(ship_lib.DEFAULT_CHECK_ROUNDS):
+        checks_ran(github, url, str(n) * 40, check("Lint", "FAILURE"))
+        run(state, claude)
+    reworks = claude.calls.count(("implement", "DB-001"))
+
+    checks_ran(github, url, "f" * 40, check("Lint", "FAILURE"))
+    run(state, claude)
+    assert claude.calls.count(("implement", "DB-001")) == reworks
+    assert status(state, "DB-001") == StoryStatus.shipped
+    assert "checks still fail" in capsys.readouterr().out
+
+
+def test_a_bot_verdict_and_failing_checks_go_back_together(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    bot_says(github, url, "Minor: rename it.\n\nScore: 9/10", "2026-01-02T10:00:00Z")
+    checks_ran(github, url, "a" * 40, check("Lint", "FAILURE"))
+    run(state, claude)
+    rework = claude.prompts[("implement", "DB-001")]
+    assert "rename it" in rework and "**Lint** (failure)" in rework
+    assert claude.calls.count(("implement", "DB-001")) == 2
+
+
+def test_the_ship_step_fixes_failing_checks_before_it_returns(repo, github) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    with_ship_step(state)
+    with_review_bot(state)
+    claude = Claude()
+    run(state, claude)
+    assert "Until every check passes" in claude.prompts[("ship", "DB-001")]
 
 
 def with_auto_merge(state: StateManager, value) -> None:

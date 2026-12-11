@@ -49,6 +49,11 @@ DEFAULT_SHIP_TIMEOUT = 3600   # a ship step may run its own review rounds
 DEFAULT_POLL_INTERVAL = 300   # seconds between looks at the open pull requests
 DEFAULT_REVIEW_BOT_ROUNDS = 3  # reworks for the review bot per story, before it is left to people
 DEFAULT_MERGE_METHOD = "squash"
+DEFAULT_CHECK_ROUNDS = 3       # reworks for failing checks per story, before it is left to people
+_FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+_FAILED_STATES = {"FAILURE", "ERROR"}
+_ACTIONS_JOB_RE = re.compile(r"/actions/runs/\d+/job/(\d+)")
+_CHECK_LOG_LINES = 80
 MERGE_METHODS = ("squash", "merge", "rebase")
 
 # Dependencies that will never bring code: nothing to wait for.
@@ -147,6 +152,13 @@ def load_settings(state: StateManager) -> Settings:
         review_bot=bot,
         auto_merge=_auto_merge(state.get_config("auto_merge", None), bot),
     )
+
+
+def _check_failed(check: dict) -> bool:
+    """A check run that finished badly, or a commit status that says so."""
+    if "conclusion" in check or "status" in check:
+        return str(check.get("conclusion") or "").upper() in _FAILED_CONCLUSIONS
+    return str(check.get("state") or "").upper() in _FAILED_STATES
 
 
 def _auto_merge(raw, bot: ReviewBot | None) -> AutoMerge | None:
@@ -579,10 +591,13 @@ class Flow:
     def _waiting_instructions(self) -> str:
         bot = self.settings.review_bot
         if bot is None:
-            return "Do not wait for reviewers or for the merge — pralph watches the pull request itself.\n"
+            return ("After each push, wait for the checks; fix every check that fails, run it again locally "
+                    "and push again. Do not wait for reviewers or for the merge — pralph watches the pull request "
+                    "itself.\n")
         return (
             f"After each push, wait for the checks and for the newest pull request comment by `{bot.author}`, "
-            f"which reviews the pushed commit. Until that comment contains `{bot.passes_with}`, fix every finding "
+            f"which reviews the pushed commit. Until every check passes and that comment contains "
+            f"`{bot.passes_with}`, fix every failing check and every finding "
             "a change on this branch can fix, the minor ones too, review the fix locally and push again, "
             f"for at most {bot.max_rounds} rounds. A finding only a person can settle (a permission to confirm, "
             "a decision to make) is not fixed by code: name it in your answer.\n"
@@ -722,6 +737,48 @@ class Flow:
         ])
         return text + "\n", str(newest["createdAt"]), {**info, "review_bot_rounds": rounds + 1}
 
+    def _failed_checks(self, story: Story, pr: dict, pr_url: str, info: dict) -> tuple[str, dict]:
+        """Checks that failed on the pushed head, if it was not sent back for them already.
+
+        Returns (text for the rework, the git info with the head and the round recorded).
+        """
+        head = str(pr.get("headRefOid") or "")
+        if not head or head == info.get("checks_failed_on"):
+            return "", info
+        failed = [c for c in pr.get("statusCheckRollup") or [] if isinstance(c, dict) and _check_failed(c)]
+        if not failed:
+            return "", info
+        rounds = int(info.get("check_rounds") or 0)
+        if rounds >= DEFAULT_CHECK_ROUNDS:
+            self._warn(f"check-rounds:{story.id}", f"{story.id}: checks still fail on {pr_url} after "
+                       f"{rounds} reworks — left to people")
+            return "", info
+        lines = ["# Checks failed on the pull request", "", pr_url, "",
+                 f"These checks failed on the pushed commit `{head[:12]}`:", ""]
+        for check in failed:
+            name = check.get("name") or check.get("context") or "check"
+            outcome = str(check.get("conclusion") or check.get("state") or "").lower()
+            url = check.get("detailsUrl") or check.get("targetUrl") or ""
+            lines.append(f"- **{name}** ({outcome}) {url}".rstrip())
+            log = self._check_log(pr_url, url)
+            if log:
+                lines += ["", "```", log, "```", ""]
+        lines += ["", "Find the cause of every failure and fix it on this branch, then run the same check locally. "
+                  "A failure only a person can settle (a secret, a permission, a flaky service outside this "
+                  "repository) is not fixed by code: name it in your summary."]
+        return "\n".join(lines) + "\n", {**info, "checks_failed_on": head, "check_rounds": rounds + 1}
+
+    def _check_log(self, pr_url: str, details_url: str) -> str:
+        """The tail of a failed GitHub Actions job's log, if the check is one."""
+        job = _ACTIONS_JOB_RE.search(details_url)
+        match = _GITHUB_PR_RE.match(pr_url)
+        if not job or not match:
+            return ""
+        host, owner, repo, _ = match.groups()
+        repo_ref = f"{owner}/{repo}" if host == "github.com" else f"{host}/{owner}/{repo}"
+        out = self._gh(["run", "view", "--job", job.group(1), "--log-failed", "-R", repo_ref], self.root) or ""
+        return "\n".join(out.strip().splitlines()[-_CHECK_LOG_LINES:])
+
     def _approvals(self, pr: dict) -> int | None:
         """How many people approved the pull request; None while someone's last word asks for changes."""
         if pr.get("reviewDecision") in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
@@ -841,7 +898,8 @@ class Flow:
                 continue
             if story.status == StoryStatus.shipped and pr_url:
                 pr = self._gh_json(
-                    ["pr", "view", pr_url, "--json", "state,reviews,comments,url,mergeable,baseRefName,baseRefOid"
+                    ["pr", "view", pr_url, "--json", "state,reviews,comments,url,mergeable,baseRefName,baseRefOid,"
+                     "headRefOid,statusCheckRollup"
                      + (",reviewDecision,mergeStateStatus,commits" if self.settings.auto_merge else "")], self.root)
                 if isinstance(pr, dict):
                     if pr.get("state") == "MERGED":
@@ -863,6 +921,10 @@ class Flow:
                         if not feedback:
                             feedback, newest, info = self._bot_verdict(story, pr, pr_url, since, info)
                             note = f"The review bot did not pass {pr_url}"
+                        failed, info = self._failed_checks(story, pr, pr_url, info)
+                        if failed:
+                            note = f"{note}; checks failed" if feedback else f"Checks failed on {pr_url}"
+                            feedback = "\n".join(part for part in (feedback, failed) if part)
                         if feedback:
                             self.state.write_review_feedback(story.id, feedback)
                             self._save_info(story, {**info, "pr_feedback_at": newest})
