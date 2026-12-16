@@ -310,6 +310,17 @@ def waiting_reason(story: Story) -> str:
     return f"on branch {info.get('branch')}, not merged yet"
 
 
+def work_location(story: Story) -> str:
+    """Where a person finds a story's work: its pull request, else its branch and worktree."""
+    info = git_info(story)
+    if info.get("pr_url"):
+        return str(info["pr_url"])
+    if not info.get("branch"):
+        return ""
+    worktree = info.get("worktree")
+    return f"no pull request yet — branch {info['branch']}" + (f" in {worktree}" if worktree else "")
+
+
 # ── processes ────────────────────────────────────────────────────────
 
 

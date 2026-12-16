@@ -494,7 +494,7 @@ Read
 
 #### When a story needs a person
 
-Some stories cannot be finished in code alone — infrastructure has to be applied, a deployment checked. The implementation can answer with `needs_human` and say what is left. pralph then pauses that story (`needs_human`), puts the request on the Linear issue as a comment, keeps the stories that depend on it waiting, and carries on with the rest.
+Some stories cannot be finished in code alone — infrastructure has to be applied, a deployment checked. The implementation can answer with `needs_human` and say what is left. pralph then pauses that story (`needs_human`), puts the request on the Linear issue as a comment, keeps the stories that depend on it waiting, and carries on with the rest. With a branch per story, it also says where the work is: the pull request's URL, or, before there is one, the branch and its worktree.
 
 ```bash
 pralph unblock INFRA-003 -m "Applied to staging, deploy is green"

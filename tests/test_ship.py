@@ -1206,6 +1206,26 @@ def test_story_that_needs_a_person_pauses_and_holds_its_dependents(repo) -> None
     assert ("implement", "API-001") in claude.calls and ps.completion_reason == "all_stories_done"
 
 
+def test_a_paused_story_says_where_its_work_is(repo, capsys) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    claude = Claude()
+    claude.answers["DB-001"] = [{"status": "needs_human", "summary": "Built",
+                                 "reason": "Approve the infra plan in Buildkite " + "and check it " * 30}]
+    run(state, claude)
+
+    worktree = story(state, "DB-001").metadata["git"]["worktree"]
+    out = capsys.readouterr().out
+    where = f"→ no pull request yet — branch db-001-schema in {worktree}"
+    assert f"    {where}\n" in out, "said when it pauses"
+    assert f"      {where}\n" in out, "and in the waiting list, whatever the length of the reason"
+
+    def opened(s: Story) -> None:
+        s.metadata["git"]["pr_url"] = "https://github.com/acme/shop/pull/7"
+
+    state.update_story("DB-001", opened)
+    assert ship_lib.work_location(story(state, "DB-001")) == "https://github.com/acme/shop/pull/7"
+
+
 def test_implementation_cannot_claim_to_have_shipped(repo) -> None:
     state = make_state(repo, two_stories()[:1])
     claude = Claude()

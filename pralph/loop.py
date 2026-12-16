@@ -1643,6 +1643,9 @@ def _note_pause(state: StateManager, story: Story, status: StoryStatus, parsed: 
 
         state.update_story(story.id, mutate, notify=False)
         click.echo(click.style(f"  ⏸ {story.id} needs a person: ", fg='yellow', bold=True) + reason[:300])
+        where = ship_lib.work_location(story)
+        if where:
+            click.echo(f"    → {where}")
         click.echo(f"    When that is done: pralph unblock {story.id}")
     elif status == StoryStatus.implemented and (story.metadata.get("needs_human") or story.metadata.get("human_note")):
         def clear(s: Story) -> None:
@@ -1663,6 +1666,9 @@ def _report_waiting(waiting: list[Story], blocked: dict[str, list[str]]) -> None
     click.echo(click.style(f"  Waiting for {len(waiting)} {'story' if len(waiting) == 1 else 'stories'}:", bold=True))
     for story in waiting:
         click.echo(f"    {click.style(story.id, fg='blue')}: {ship_lib.waiting_reason(story)[:200]}")
+        where = ship_lib.work_location(story) if story.status == StoryStatus.needs_human else ""
+        if where:
+            click.echo(f"      → {where}")
     if blocked:
         held = ", ".join(f"{sid} (after {', '.join(deps)})" for sid, deps in sorted(blocked.items()))
         click.echo(f"    held back until then: {held}")
