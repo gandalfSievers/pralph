@@ -6,6 +6,7 @@ GitHub CLI are played by ``Claude`` and ``GitHub``.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import re
 import subprocess
@@ -141,6 +142,7 @@ class GitHub:
         self.calls: list[list[str]] = []
         self.merge_fails = False
         self.job_logs: dict[str, str] = {}
+        self.reruns: list[str] = []
 
     def pull(self, url: str) -> dict:
         return self.pulls.setdefault(url, {"url": url, "state": "OPEN", "reviews": []})
@@ -159,6 +161,9 @@ class GitHub:
             if self.merge_fails:
                 return subprocess.CompletedProcess(cmd, 1, "", "Pull request is not mergeable")
             pr.update(state="MERGED", merged_with=cmd[4])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1:3] == ["run", "rerun"]:
+            self.reruns.append(cmd[3])
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[1:3] == ["run", "view"]:
             return subprocess.CompletedProcess(cmd, 0, self.job_logs.get(cmd[cmd.index("--job") + 1], ""), "")
@@ -834,6 +839,54 @@ def test_the_ship_step_fixes_failing_checks_before_it_returns(repo, github) -> N
     claude = Claude()
     run(state, claude)
     assert "Until every check passes" in claude.prompts[("ship", "DB-001")]
+
+
+def silent_bot(github: GitHub, url: str, finished_at: str = "2026-01-03T00:10:00Z") -> None:
+    """The bot passed an earlier push; the last push (a rebase) got its check run but no comment."""
+    bot_says(github, url, "Score: 10/10", "2026-01-02T10:00:00Z")
+    github.pull(url).update(
+        headRefOid="c" * 40, commits=[{"committedDate": "2026-01-03T00:00:00Z"}],
+        statusCheckRollup=[{"__typename": "CheckRun", "name": "claude-pr", "status": "COMPLETED",
+                            "conclusion": "SUCCESS", "completedAt": finished_at,
+                            "detailsUrl": "https://github.com/acme/shop/actions/runs/77/job/5"}])
+
+
+def test_a_review_bot_silent_on_the_last_push_is_run_again_once(repo, github, capsys) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state, check="claude-pr")
+    silent_bot(github, url)
+    assert ship_lib.Flow(state).refresh() == []
+    assert github.reruns == ["77"]
+    assert status(state, "DB-001") == StoryStatus.shipped
+
+    ship_lib.Flow(state).refresh()
+    assert github.reruns == ["77"], "one re-run per head"
+    assert "even after a re-run — left to people" in capsys.readouterr().out
+
+
+def test_a_review_bot_is_not_run_again_when_it_reviewed_the_last_push(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state, check="claude-pr")
+    silent_bot(github, url)
+    bot_says(github, url, "Score: 10/10", "2026-01-03T00:09:00Z")
+    ship_lib.Flow(state).refresh()
+    assert github.reruns == []
+
+
+def test_a_review_bot_gets_time_to_post_after_its_check(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state, check="claude-pr")
+    silent_bot(github, url, finished_at=datetime.now(timezone.utc).isoformat())
+    ship_lib.Flow(state).refresh()
+    assert github.reruns == []
+
+
+def test_without_its_check_named_a_silent_review_bot_is_left_alone(repo, github) -> None:
+    state, claude, url = shipped(repo, github, two_stories()[:1])
+    with_review_bot(state)
+    silent_bot(github, url)
+    ship_lib.Flow(state).refresh()
+    assert github.reruns == []
 
 
 def with_auto_merge(state: StateManager, value) -> None:

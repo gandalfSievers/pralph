@@ -54,6 +54,8 @@ _FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIR
 _FAILED_STATES = {"FAILURE", "ERROR"}
 _ACTIONS_JOB_RE = re.compile(r"/actions/runs/\d+/job/(\d+)")
 _CHECK_LOG_LINES = 80
+_ACTIONS_RUN_RE = re.compile(r"/actions/runs/(\d+)")
+BOT_SILENCE_GRACE = 600        # seconds after its check finished before a silent review bot is run again
 MERGE_METHODS = ("squash", "merge", "rebase")
 
 # Dependencies that will never bring code: nothing to wait for.
@@ -112,6 +114,7 @@ class ReviewBot:
     author: str
     passes_with: str
     max_rounds: int = DEFAULT_REVIEW_BOT_ROUNDS
+    check: str = ""
 
 
 def ship_prompt_path(state: StateManager) -> Path:
@@ -152,6 +155,21 @@ def load_settings(state: StateManager) -> Settings:
         review_bot=bot,
         auto_merge=_auto_merge(state.get_config("auto_merge", None), bot),
     )
+
+
+def _last_push(pr: dict) -> str:
+    """When the newest commit on the pull request was made (a rebase makes it new)."""
+    return max((str(c.get("committedDate") or "") for c in pr.get("commits") or [] if isinstance(c, dict)), default="")
+
+
+def _seconds_since(stamp) -> float:
+    try:
+        then = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if then.tzinfo is None:
+        return 0.0
+    return (datetime.now(then.tzinfo) - then).total_seconds()
 
 
 def _check_failed(check: dict) -> bool:
@@ -232,7 +250,8 @@ def _review_bot(raw) -> ReviewBot | None:
     passes_with = str(raw.get("passes_with") or "").strip()
     if not author or not passes_with:
         return None
-    return ReviewBot(author, passes_with, _positive(raw.get("max_rounds"), DEFAULT_REVIEW_BOT_ROUNDS))
+    return ReviewBot(author, passes_with, _positive(raw.get("max_rounds"), DEFAULT_REVIEW_BOT_ROUNDS),
+                     str(raw.get("check") or "").strip())
 
 
 def _positive(value, default: int) -> int:
@@ -779,6 +798,36 @@ class Flow:
         out = self._gh(["run", "view", "--job", job.group(1), "--log-failed", "-R", repo_ref], self.root) or ""
         return "\n".join(out.strip().splitlines()[-_CHECK_LOG_LINES:])
 
+    def _rerun_silent_bot(self, story: Story, pr: dict, pr_url: str, info: dict) -> None:
+        """Run the review bot's check again, once per head, when it finished on the last push without a verdict."""
+        bot = self.settings.review_bot
+        head = str(pr.get("headRefOid") or "")
+        if bot is None or not bot.check or not head:
+            return
+        pushed = _last_push(pr)
+        if any((c.get("author") or {}).get("login") == bot.author and str(c.get("createdAt") or "") > pushed
+               for c in pr.get("comments") or [] if isinstance(c, dict)):
+            return
+        finished = [c for c in pr.get("statusCheckRollup") or [] if isinstance(c, dict)
+                    and c.get("name") == bot.check and str(c.get("status") or "").upper() == "COMPLETED"]
+        if not finished or not all(_seconds_since(c.get("completedAt")) >= BOT_SILENCE_GRACE for c in finished):
+            return
+        if info.get("bot_rerun_for") == head:
+            self._warn(f"bot-silent:{story.id}", f"{story.id}: {bot.author} posted no review of {pr_url}'s last push, "
+                       "even after a re-run — left to people")
+            return
+        run = _ACTIONS_RUN_RE.search(str(finished[-1].get("detailsUrl") or ""))
+        match = _GITHUB_PR_RE.match(pr_url)
+        if not run or not match:
+            return
+        host, owner, repo, _ = match.groups()
+        repo_ref = f"{owner}/{repo}" if host == "github.com" else f"{host}/{owner}/{repo}"
+        if self._gh(["run", "rerun", run.group(1), "-R", repo_ref], self.root) is None:
+            return
+        self._echo(click.style(f"  [git] {story.id}: {bot.author} posted no review of the last push — "
+                               f"re-running {bot.check}", fg="cyan"))
+        self._save_info(story, {**info, "bot_rerun_for": head})
+
     def _approvals(self, pr: dict) -> int | None:
         """How many people approved the pull request; None while someone's last word asks for changes."""
         if pr.get("reviewDecision") in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
@@ -798,8 +847,7 @@ class Flow:
         """The review bot's newest comment on the last push passes it: its mark, or a high enough score."""
         bot = self.settings.review_bot
         assert bot is not None
-        commits = [c for c in pr.get("commits") or [] if isinstance(c, dict)]
-        pushed = max((str(c.get("committedDate") or "") for c in commits), default="")
+        pushed = _last_push(pr)
         verdicts = [c for c in pr.get("comments") or [] if isinstance(c, dict)
                     and (c.get("author") or {}).get("login") == bot.author and str(c.get("createdAt") or "") > pushed]
         if not verdicts:
@@ -899,8 +947,8 @@ class Flow:
             if story.status == StoryStatus.shipped and pr_url:
                 pr = self._gh_json(
                     ["pr", "view", pr_url, "--json", "state,reviews,comments,url,mergeable,baseRefName,baseRefOid,"
-                     "headRefOid,statusCheckRollup"
-                     + (",reviewDecision,mergeStateStatus,commits" if self.settings.auto_merge else "")], self.root)
+                     "headRefOid,statusCheckRollup,commits"
+                     + (",reviewDecision,mergeStateStatus" if self.settings.auto_merge else "")], self.root)
                 if isinstance(pr, dict):
                     if pr.get("state") == "MERGED":
                         mark(story, StoryStatus.merged, f"Pull request merged: {pr_url}", pr_url=pr_url)
@@ -936,6 +984,8 @@ class Flow:
                             changes.append((story.id, story.status.value, StoryStatus.implemented.value, note))
                             self.state.mark_story_status(story.id, StoryStatus.implemented, summary=note,
                                                          extra={"pr_url": pr_url}, next_step="ship")
+                        else:
+                            self._rerun_silent_bot(story, pr, pr_url, info)
                     continue
             # No pull request to ask (or no gh): the branch itself tells.
             if story.status in (StoryStatus.shipped, StoryStatus.implemented) and info.get("branch"):
