@@ -1226,6 +1226,33 @@ def test_a_paused_story_says_where_its_work_is(repo, capsys) -> None:
     assert ship_lib.work_location(story(state, "DB-001")) == "https://github.com/acme/shop/pull/7"
 
 
+def test_steps_for_people_at_the_merge_ship_the_story_and_leave_the_merge_to_them(repo, github, capsys) -> None:
+    state = make_state(repo, two_stories()[:1], worktree_dir="../trees")
+    with_ship_step(state)
+    with_auto_merge(state, {"min_approvals": 1})
+    claude = Claude()
+    steps = "Before merge: approve the infra plan in Buildkite. After merge: create the service key."
+    claude.answers["DB-001"] = [{"status": "implemented", "summary": "Built", "for_people": steps}]
+    run(state, claude)
+
+    assert "`for_people`" in claude.prompts[("implement", "DB-001")], "the implementation is told how"
+    assert steps in claude.prompts[("ship", "DB-001")] and '"For people"' in claude.prompts[("ship", "DB-001")]
+    shipped_story = story(state, "DB-001")
+    assert shipped_story.status == StoryStatus.shipped
+    url = shipped_story.metadata["git"]["pr_url"]
+    assert ship_lib.waiting_reason(shipped_story) == f"pull request open: {url} — for people: {steps}"
+
+    ready_to_merge(github, url, bot=None)
+    ship_lib.Flow(state).refresh()
+    assert not merged(github, url) and status(state, "DB-001") == StoryStatus.shipped
+    assert f"DB-001: {url} has steps for people — merging is up to you" in capsys.readouterr().out
+
+    claude.answers["DB-001"] = [{"status": "implemented", "summary": "Reworked"}]
+    state.mark_story_status("DB-001", StoryStatus.rework)
+    run(state, claude)
+    assert "for_people" not in story(state, "DB-001").metadata, "each implementation says it anew"
+
+
 def test_implementation_cannot_claim_to_have_shipped(repo) -> None:
     state = make_state(repo, two_stories()[:1])
     claude = Claude()

@@ -1633,6 +1633,7 @@ def _reported_status(status_str: str, *, default: StoryStatus) -> StoryStatus:
 
 def _note_pause(state: StateManager, story: Story, status: StoryStatus, parsed: dict) -> None:
     """Remember why a story waits for a person — and forget it once the story is through."""
+    _note_for_people(state, story, status, parsed)
     if status == StoryStatus.needs_human:
         reason = str(parsed.get("reason") or parsed.get("summary") or "").strip()
         pause = {"reason": reason, "at": datetime.now().isoformat()}
@@ -1653,6 +1654,23 @@ def _note_pause(state: StateManager, story: Story, status: StoryStatus, parsed: 
             s.metadata.pop("human_note", None)
 
         state.update_story(story.id, clear, notify=False)
+
+
+def _note_for_people(state: StateManager, story: Story, status: StoryStatus, parsed: dict) -> None:
+    """Keep the steps an implementation leaves to people on its pull request; each implementation replaces them."""
+    if status != StoryStatus.implemented:
+        return
+    steps = str(parsed.get("for_people") or "").strip()
+
+    def mutate(s: Story) -> None:
+        if steps:
+            s.metadata["for_people"] = steps
+        else:
+            s.metadata.pop("for_people", None)
+
+    state.update_story(story.id, mutate, notify=False)
+    if steps:
+        click.echo(click.style(f"  ✋ {story.id} leaves steps to people, on its pull request: ", fg='yellow') + steps[:300])
 
 
 def _report_flow_changes(changes: list[tuple[str, str, str, str]]) -> bool:

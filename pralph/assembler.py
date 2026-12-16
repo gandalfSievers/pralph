@@ -324,6 +324,19 @@ def _build_git_context(story: Story) -> str:
     ]
     if info.get("pr_url"):
         lines.append(f"- A pull request for it is already open ({info['pr_url']}); your commits will be added to it")
+    lines += [
+        "",
+        "Steps a person takes on the pull request, at the merge or after it — approve a pipeline step, check a "
+        "plan, confirm a commit footer, run something once it is deployed — are no reason to pause: they need "
+        "the pull request to exist. Return `implemented` and list them in `for_people`:",
+        "",
+        "```json",
+        '{"status": "implemented", "summary": "What was built", "for_people": "Before merge: … After merge: …"}',
+        "```",
+        "",
+        "pralph opens the pull request, puts the steps on it and leaves its merge to a person. Pause with "
+        "`needs_human` only for what has to happen before the code itself can be finished.",
+    ]
     return "\n".join(lines) + "\n"
 
 

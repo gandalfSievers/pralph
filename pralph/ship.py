@@ -306,8 +306,14 @@ def waiting_reason(story: Story) -> str:
         reason = (story.metadata.get("needs_human") or {}).get("reason") or "see the story"
         return f"needs a person: {reason}"
     if story.status == StoryStatus.shipped:
-        return f"pull request open: {info.get('pr_url') or info.get('branch')}"
+        steps = for_people(story)
+        return f"pull request open: {info.get('pr_url') or info.get('branch')}" + (f" — for people: {steps}" if steps else "")
     return f"on branch {info.get('branch')}, not merged yet"
+
+
+def for_people(story: Story) -> str:
+    """Steps the implementation left to people on the pull request, at the merge or after it."""
+    return str(story.metadata.get("for_people") or "").strip()
 
 
 def work_location(story: Story) -> str:
@@ -598,6 +604,12 @@ class Flow:
         ]
         if values["linear_id"]:
             context.append(f"- Linear issue: {values['linear_id']} {values['linear_url']}".rstrip())
+        current = next((s for s in self.state.load_stories() if s.id == story.id), story)
+        if for_people(current):
+            context.append(
+                f"- Steps left to people, which no commit can do: {for_people(current)} — list them in the pull "
+                "request's description under a heading \"For people\", as a checklist, so whoever merges it sees them"
+            )
         if values["pr_url"] and info.get("rebase_onto"):
             context.append(
                 f"- A pull request for this branch is already open: {values['pr_url']} — it conflicts with "
@@ -876,6 +888,9 @@ class Flow:
         """auto_merge is on and every condition of it holds (see ``AutoMerge``)."""
         merge = self.settings.auto_merge
         if merge is None:
+            return False
+        if for_people(story):
+            self._warn(f"merge-for-people:{story.id}", f"{story.id}: {pr_url} has steps for people — merging is up to you")
             return False
         if merge.require_bot and self.settings.review_bot is None:
             self._warn("merge-no-bot", "auto_merge requires the review bot, but no review_bot is configured — merging is up to you")

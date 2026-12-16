@@ -496,6 +496,8 @@ Read
 
 Some stories cannot be finished in code alone — infrastructure has to be applied, a deployment checked. The implementation can answer with `needs_human` and say what is left. pralph then pauses that story (`needs_human`), puts the request on the Linear issue as a comment, keeps the stories that depend on it waiting, and carries on with the rest. With a branch per story, it also says where the work is: the pull request's URL, or, before there is one, the branch and its worktree.
 
+Steps that need the pull request, or come at the merge or after it (approve a pipeline step, check a plan, run something once it is deployed), are no reason to pause. With a branch per story the implementation answers `implemented` and lists them in `for_people`. pralph ships the story, the ship step puts them in the pull request's description under "For people", the waiting list shows them next to the pull request's URL, and `auto_merge` leaves that pull request to people. Each implementation states them again, so a rework without them clears them.
+
 ```bash
 pralph unblock INFRA-003 -m "Applied to staging, deploy is green"
 ```
