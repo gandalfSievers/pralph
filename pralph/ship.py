@@ -21,7 +21,17 @@ commit a new branch started from), ``worktree`` (if it has one), ``pr_url``,
 ``pr_feedback_at`` (the newest review comment already turned into rework) and
 ``ship_error`` / ``ship_error_at`` (why the last ship step opened no pull request),
 ``rebase_onto`` (the base the ship step is to rebase a conflicting pull request onto)
-and ``rebased_onto`` (the base head of the last rebase, so it is not tried twice).
+and ``rebased_onto`` (the base head of the last rebase, so it is not tried twice),
+``stacked_on`` (the story whose open pull request this branch is stacked on) and
+``restack`` (once that story merged: ``onto``, ``upstream`` and ``parent`` for the
+ship step's ``git rebase --onto``).
+
+With ``stack`` (``--stack``, or ``"stack": true`` in the config), a story whose
+only unmerged dependency is ``shipped`` does not wait for its merge: it starts
+from that pull request's branch and its own pull request targets it. pralph
+never merges a stacked pull request; once the one below is merged, the ship
+step rebases it onto that base and points it there. One level only: a story
+is not stacked on a pull request that is itself stacked.
 
 With ``auto_merge`` configured, pralph merges a clean pull request itself once
 enough people approved it and, if a review bot is part of the deal, the bot
@@ -87,6 +97,7 @@ class Settings:
     poll_interval: int = DEFAULT_POLL_INTERVAL
     review_bot: ReviewBot | None = None
     auto_merge: AutoMerge | None = None
+    stack: bool = False
 
 
 @dataclass
@@ -154,6 +165,7 @@ def load_settings(state: StateManager) -> Settings:
         poll_interval=_positive(state.get_config("merge_poll_interval", None), DEFAULT_POLL_INTERVAL),
         review_bot=bot,
         auto_merge=_auto_merge(state.get_config("auto_merge", None), bot),
+        stack=state.get_config("stack", False) is True,
     )
 
 
@@ -373,9 +385,12 @@ class Flow:
         *,
         echo: Callable[[str], None] = click.echo,
         sleep: Callable[[float], None] = time.sleep,
+        stack: bool | None = None,
     ) -> None:
         self.state = state
         self.settings = load_settings(state)
+        if stack is not None:
+            self.settings.stack = stack
         self.root = state.project_dir
         self._echo = echo
         self._sleep = sleep
@@ -400,7 +415,13 @@ class Flow:
         merge = self.settings.auto_merge
         if self.ships and merge is not None:
             ship += f"; merges pull requests itself once {merge_condition(merge, self.settings.review_bot)}"
+        if self.stacks:
+            ship += "; stacks a story on its dependency's open pull request"
         return f"a branch per story{where}; {ship}"
+
+    @property
+    def stacks(self) -> bool:
+        return self.enabled and self.ships and self.settings.stack
 
     def _warn(self, key: str, message: str) -> None:
         """Say it once per run: these come up on every look at every story."""
@@ -482,7 +503,12 @@ class Flow:
 
         info = dict(git_info(story))
         branch = info.get("branch") or branch_name(story)
-        base = info.get("base") or self.base_branch()
+        parent = None if info.get("base") else self.stack_parent(story, {s.id: s for s in self.state.load_stories()})
+        base = info.get("base") or (git_info(parent)["branch"] if parent else self.base_branch())
+        if parent is not None:
+            info["stacked_on"] = parent.id
+            self._echo(click.style(f"  [git] {story.id}: stacked on {parent.id}'s open pull request "
+                                   f"{git_info(parent)['pr_url']} — branching from {base}", fg="cyan"))
         self._fetch(base)
         start = self._start_point(base)
 
@@ -548,7 +574,28 @@ class Flow:
     # -- dependencies --
 
     def unmet(self, story: Story, by_id: dict[str, Story]) -> list[str]:
-        """Dependencies whose work is not available to this story yet."""
+        """Dependencies whose work is not available to this story yet (a stack parent's is)."""
+        unmet = self._unmerged(story, by_id)
+        parent = self.stack_parent(story, by_id)
+        return [dep for dep in unmet if parent is None or dep != parent.id]
+
+    def stack_parent(self, story: Story, by_id: dict[str, Story]) -> Story | None:
+        """The dependency whose open pull request this story is, or can be, stacked on."""
+        info = git_info(story)
+        if info.get("stacked_on"):
+            return by_id.get(info["stacked_on"])
+        if info.get("base") or not self.stacks:
+            return None
+        unmet = self._unmerged(story, by_id)
+        if len(unmet) != 1:
+            return None
+        parent = by_id[unmet[0]]
+        below = git_info(parent)
+        if parent.status != StoryStatus.shipped or not below.get("pr_url") or not below.get("branch"):
+            return None
+        return None if below.get("stacked_on") or below.get("restack") else parent
+
+    def _unmerged(self, story: Story, by_id: dict[str, Story]) -> list[str]:
         unmet: list[str] = []
         for dep in story.dependencies:
             other = by_id.get(dep)
@@ -610,6 +657,28 @@ class Flow:
                 f"- Steps left to people, which no commit can do: {for_people(current)} — list them in the pull "
                 "request's description under a heading \"For people\", as a checklist, so whoever merges it sees them"
             )
+        restack = info.get("restack") if isinstance(info.get("restack"), dict) else None
+        if restack:
+            target = (f"the pull request {values['pr_url']} — point it at `{restack['onto']}` with "
+                      f"`gh pr edit {values['pr_url']} --base {restack['onto']}` and update it, do not open another"
+                      if values["pr_url"] else f"the pull request, opened against `{restack['onto']}`")
+            context.append(
+                f"- This branch was stacked on {restack['parent']}'s branch, which is now merged into "
+                f"`{restack['onto']}` (perhaps squashed), and it still carries {restack['parent']}'s commits. "
+                f"Fetch, check that `git log {restack['upstream']}..HEAD` lists only this story's commits, then "
+                f"run `git rebase --onto origin/{restack['onto']} {restack['upstream']}` and resolve any conflicts "
+                "so that both sides' changes survive. Run the checks, review the rebased branch, and push it with "
+                f"`--force-with-lease` pinned to the remote head you rebased from. Then {target}"
+            )
+        elif info.get("stacked_on"):
+            below = next((s for s in self.state.load_stories() if s.id == info["stacked_on"]), None)
+            below_pr = git_info(below).get("pr_url", "") if below is not None else ""
+            context.append(
+                f"- This branch is stacked on `{values['base_branch']}`, the branch of {info['stacked_on']}'s open "
+                f"pull request {below_pr}. Open the pull request against `{values['base_branch']}`, not "
+                f"`{self.base_branch()}`, so that it shows only this story's changes, and say at the top of its "
+                f"description that it is stacked on {below_pr} and is merged after it"
+            )
         if values["pr_url"] and info.get("rebase_onto"):
             context.append(
                 f"- A pull request for this branch is already open: {values['pr_url']} — it conflicts with "
@@ -656,6 +725,7 @@ class Flow:
         again = bool(info.get("pr_url"))
         info["pr_url"] = pr_url
         info.pop("rebase_onto", None)
+        info.pop("restack", None)
         info.pop("ship_error", None)
         info.pop("ship_error_at", None)
         self._save_info(story, info)
@@ -892,6 +962,12 @@ class Flow:
         if for_people(story):
             self._warn(f"merge-for-people:{story.id}", f"{story.id}: {pr_url} has steps for people — merging is up to you")
             return False
+        info = git_info(story)
+        if info.get("stacked_on") or info.get("restack"):
+            below = info.get("stacked_on") or info["restack"].get("parent")
+            self._warn(f"merge-stacked:{story.id}", f"{story.id}: {pr_url} is stacked on {below}'s pull request — "
+                       "not merged until it is rebased onto the base branch")
+            return False
         if merge.require_bot and self.settings.review_bot is None:
             self._warn("merge-no-bot", "auto_merge requires the review bot, but no review_bot is configured — merging is up to you")
             return False
@@ -1014,11 +1090,63 @@ class Flow:
                             self._rerun_silent_bot(story, pr, pr_url, info)
                     continue
             # No pull request to ask (or no gh): the branch itself tells.
-            if story.status in (StoryStatus.shipped, StoryStatus.implemented) and info.get("branch"):
+            if story.status in (StoryStatus.shipped, StoryStatus.implemented) and info.get("branch") \
+                    and not info.get("stacked_on"):
                 if self._branch_merged(info):
                     mark(story, StoryStatus.merged, f"Branch {info['branch']} is merged into {info.get('base') or self.base_branch()}")
                     self._retire(story)
+        self._restack(changes)
         return changes
+
+    def _restack(self, changes: list[tuple[str, str, str, str]]) -> None:
+        """Stories stacked on a pull request that is merged now move onto its base; on a closed one, to a person."""
+        by_id = {s.id: s for s in self.state.load_stories()}
+        for story in by_id.values():
+            info = git_info(story)
+            below = by_id.get(info.get("stacked_on") or "")
+            if below is None or story.status in (StoryStatus.merged, *_NO_CODE):
+                continue
+            if below.status == StoryStatus.merged:
+                onto = git_info(below).get("base") or self.base_branch()
+                upstream = self._stack_upstream(info, git_info(below))
+                moved = {k: v for k, v in info.items() if k not in ("stacked_on", "rebase_onto")}
+                self._save_info(story, {**moved, "base": onto,
+                                        "restack": {"onto": onto, "upstream": upstream, "parent": below.id}})
+                note = f"{below.id} is merged: moving {info.get('branch')} onto {onto}"
+                if story.status == StoryStatus.shipped and info.get("pr_url"):
+                    changes.append((story.id, story.status.value, StoryStatus.implemented.value, note))
+                    self.state.mark_story_status(story.id, StoryStatus.implemented, summary=note,
+                                                 extra={"pr_url": info["pr_url"]}, next_step="ship")
+                else:
+                    self._echo(click.style(f"  [git] {story.id}: {note} when it ships", fg="cyan"))
+            elif below.status in _NO_CODE and story.status != StoryStatus.needs_human:
+                reason = (f"It is stacked on {below.id}'s branch {git_info(below).get('branch')}, whose pull request "
+                          f"was closed without a merge. Rebase {info.get('branch')} onto {self.base_branch()} "
+                          "without that work, or close it.")
+
+                def pause(s: Story) -> None:
+                    s.metadata["needs_human"] = {"reason": reason, "at": datetime.now().isoformat()}
+                    s.metadata["git"] = {k: v for k, v in info.items() if k != "stacked_on"}
+
+                self.state.update_story(story.id, pause, notify=False)
+                changes.append((story.id, story.status.value, StoryStatus.needs_human.value, reason))
+                self.state.mark_story_status(story.id, StoryStatus.needs_human, summary=reason, extra={"reason": reason})
+
+    def _stack_upstream(self, info: dict, below: dict) -> str:
+        """The newest commit of the story below that this branch carries: where its own commits begin."""
+        branch = info.get("branch") or ""
+        found: list[str] = []
+        for ref in (f"refs/heads/{below.get('branch')}", f"refs/remotes/origin/{below.get('branch')}"):
+            if below.get("branch") and git_ok(self.root, "rev-parse", "--verify", "--quiet", ref):
+                try:
+                    found.append(git(self.root, "merge-base", branch, ref))
+                except GitError:
+                    pass
+        if info.get("start") and git_ok(self.root, "merge-base", "--is-ancestor", info["start"], branch):
+            found.append(info["start"])
+        if not found:
+            return str(info.get("start") or "")
+        return max(found, key=lambda sha: int(git(self.root, "rev-list", "--count", sha)))
 
     def sleep(self) -> None:
         self._sleep(self.settings.poll_interval)

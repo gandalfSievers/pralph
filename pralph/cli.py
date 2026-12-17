@@ -488,9 +488,12 @@ def refine(ctx, instruction, prompt, story_ids, id_pattern):
               help="Work off the linked Linear project or issue [default: on when linked; "
                    "--story-id ENG-123 links an unlinked checkout to that issue]")
 @click.option("--wait/--no-wait", default=True, help="With a branch per story: wait for open pull requests to be merged when nothing else can be worked on")
+@click.option("--stack/--no-stack", default=None,
+              help="With a ship step: a story whose only unmerged dependency has an open pull request starts "
+                   "from that pull request's branch instead of waiting for the merge [default: the config's stack]")
 @click.option("--reset", is_flag=True, help="Reset phase state and start fresh")
 @click.pass_context
-def implement(ctx, story_id, phase1, review, compound, prompt, use_linear, wait, reset):
+def implement(ctx, story_id, phase1, review, compound, prompt, use_linear, wait, stack, reset):
     """Phase 3: Implement stories from backlog."""
     _link_issue_for(ctx, story_id, use_linear)
     linear_mode = {None: "auto", True: "required", False: "off"}[use_linear]
@@ -522,7 +525,7 @@ def implement(ctx, story_id, phase1, review, compound, prompt, use_linear, wait,
             click.echo(f"  linear mode: {_READ_MOSTLY}")
     if state.spec_mode:
         click.echo(f"  spec-driven: {', '.join(sp.name for sp in spec_lib.list_specs(state)) or 'no specs yet'}")
-    branches = ship_lib.Flow(state).describe()
+    branches = ship_lib.Flow(state, stack=stack).describe()
     if branches:
         click.echo(f"  git: {branches}")
     if story_id:
@@ -546,6 +549,7 @@ def implement(ctx, story_id, phase1, review, compound, prompt, use_linear, wait,
         max_budget_usd=ctx.obj["max_budget_usd"],
         tracker=tracker,
         wait=wait,
+        stack=stack,
     )
 
 

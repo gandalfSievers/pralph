@@ -471,6 +471,16 @@ When nothing can be worked on but pull requests are still open, `implement` wait
 
 Watching pull requests needs the [GitHub CLI](https://cli.github.com) (`gh`), logged in. Without it pralph still notices merges by looking at the branch, and — with a Linear link — by the issue being Done; it cannot see requested changes.
 
+#### Stacking on an open pull request (opt-in)
+
+With `pralph implement --stack` (or `"stack": true` in the configuration), a story does not wait for a merge when its only unmerged dependency is `shipped`, its pull request open. It starts from that pull request's branch, and the ship step opens its pull request against that branch, so that it shows only the story's own changes and says what it is stacked on. This is for a pull request that waits on someone else's review while the work after it carries on.
+
+- pralph never merges a stacked pull request, whatever `auto_merge` says.
+- Once the pull request below is merged, the ship step runs again: it rebases the branch onto the base with `git rebase --onto`, dropping the commits of the story below (squashed or not), pushes with `--force-with-lease` and points the pull request at the base. From then on it is an ordinary pull request.
+- If the pull request below is closed without a merge, the stacked story waits for a person.
+- One level only. A story with two unmerged dependencies, or whose dependency is itself stacked, waits for the merge as before.
+- `--stack` decides only which new stories are stacked. A story that was stacked stays stacked, and is moved onto the base by any later run.
+
 #### The ship step
 
 `.pralph/ship.md` is a prompt. pralph fills in `{{story_id}}`, `{{story_title}}`, `{{branch}}`, `{{base_branch}}`, `{{linear_id}}`, `{{linear_url}}`, `{{pr_url}}` (when a pull request is already open) and `{{worktree}}`, adds the same facts as a list, and asks for the pull request URL as the last line of the answer.

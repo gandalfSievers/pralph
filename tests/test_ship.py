@@ -1273,3 +1273,117 @@ def test_cli_implement_says_how_stories_are_branched(repo) -> None:
     assert "git: a branch per story, worktrees in" in result.output and "no ship step" in result.output
     assert "Waiting for 1 story:" in result.output and "on branch db-001-schema, not merged yet" in result.output
     assert status(state, "DB-001") == StoryStatus.implemented
+
+
+# ── stacking on an open pull request ──────────────────────────────────
+
+
+def stacked(repo: Path, github: GitHub, stories: list[Story] | None = None, **kwargs) -> tuple[StateManager, Claude, str]:
+    """DB-001 shipped and pushed; API-001 stacked on it in a run with --stack."""
+    state = make_state(repo, stories or two_stories(), worktree_dir="../trees")
+    with_ship_step(state)
+    claude = Claude()
+    run(state, claude)
+    url = story(state, "DB-001").metadata["git"]["pr_url"]
+    github.pull(url)
+    sh(repo, "git", "push", "--quiet", "origin", "db-001-schema")
+    run(state, claude, stack=True, **kwargs)
+    return state, claude, url
+
+
+def test_without_stacking_a_story_waits_for_its_dependencys_merge(repo, github) -> None:
+    state, claude, _ = shipped(repo, github)
+    run(state, claude, stack=False)
+    assert ("implement", "API-001") not in claude.calls
+
+
+def test_a_stacked_story_starts_from_its_dependencys_open_pull_request(repo, github, capsys) -> None:
+    state, claude, url = stacked(repo, github)
+
+    api = claude.cwds[("implement", "API-001")]
+    assert (api / "DB-001.txt").exists(), "it builds on the work in the open pull request"
+    info = story(state, "API-001").metadata["git"]
+    assert info["base"] == "db-001-schema" and info["stacked_on"] == "DB-001"
+    prompt = claude.prompts[("ship", "API-001")]
+    assert "stacked on `db-001-schema`, the branch of DB-001's open pull request " + url in prompt
+    assert "Open the pull request against `db-001-schema`, not `main`" in prompt
+    assert status(state, "API-001") == StoryStatus.shipped
+    assert f"API-001: stacked on DB-001's open pull request {url}" in capsys.readouterr().out
+
+
+def test_the_config_switches_stacking_on(repo, github) -> None:
+    state, claude, _ = shipped(repo, github)
+    cfg = state.state_dir / "config.json"
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "stack": True}))
+    run(state, claude)
+    assert story(state, "API-001").metadata["git"]["stacked_on"] == "DB-001"
+
+
+def test_a_story_with_two_open_dependencies_is_not_stacked(repo, github) -> None:
+    stories = [*two_stories()[:1], Story(id="DB-002", title="Index", content="c", category="DB"),
+               Story(id="API-001", title="List products", content="c", category="API", dependencies=["DB-001", "DB-002"])]
+    state, claude, _ = shipped(repo, github, stories)
+    run(state, claude, stack=True)
+    assert ("implement", "API-001") not in claude.calls
+
+
+def test_a_story_is_not_stacked_on_a_stacked_pull_request(repo, github) -> None:
+    stories = [*two_stories(), Story(id="UI-001", title="Product list", content="c", category="UI", dependencies=["API-001"])]
+    state, claude, _ = stacked(repo, github, stories)
+    github.pull(story(state, "API-001").metadata["git"]["pr_url"])
+    run(state, claude, stack=True)
+    assert ("implement", "UI-001") not in claude.calls
+
+
+def test_a_stacked_pull_request_is_never_merged_by_pralph(repo, github, capsys) -> None:
+    state, claude, _ = stacked(repo, github)
+    with_auto_merge(state, {"min_approvals": 1})
+    api_url = story(state, "API-001").metadata["git"]["pr_url"]
+    ready_to_merge(github, api_url, bot=None)
+    ship_lib.Flow(state).refresh()
+    assert github.pull(api_url)["state"] == "OPEN" and status(state, "API-001") == StoryStatus.shipped
+    assert "is stacked on DB-001's pull request" in capsys.readouterr().out
+
+
+def test_once_the_pull_request_below_is_merged_the_stacked_one_moves_onto_the_base(repo, github, capsys) -> None:
+    state, claude, url = stacked(repo, github)
+    below_head = sh(repo, "git", "rev-parse", "db-001-schema")
+    merge_into_main(repo, "db-001-schema")
+    github.pull(url)["state"] = "MERGED"
+    before = len(claude.calls)
+    run(state, claude, stack=True)
+
+    assert status(state, "DB-001") == StoryStatus.merged
+    assert claude.calls[before:] == [("ship", "API-001")]
+    prompt = claude.prompts[("ship", "API-001")]
+    api_url = story(state, "API-001").metadata["git"]["pr_url"]
+    assert f"git rebase --onto origin/main {below_head}" in prompt
+    assert f"gh pr edit {api_url} --base main" in prompt and "--force-with-lease" in prompt
+    info = story(state, "API-001").metadata["git"]
+    assert info["base"] == "main" and "stacked_on" not in info and "restack" not in info
+    assert status(state, "API-001") == StoryStatus.shipped and claude.pulls == 2
+    assert "API-001: shipped → implemented (DB-001 is merged: moving api-001-list-products onto main)" in capsys.readouterr().out
+
+    before = len(claude.calls)
+    run(state, claude, stack=True)
+    assert len(claude.calls) == before, "moved once"
+
+
+def test_stacking_outlives_the_flag(repo, github) -> None:
+    state, claude, url = stacked(repo, github)
+    merge_into_main(repo, "db-001-schema")
+    github.pull(url)["state"] = "MERGED"
+    before = len(claude.calls)
+    run(state, claude)
+    assert claude.calls[before:] == [("ship", "API-001")], "a story stacked earlier is moved without --stack too"
+
+
+def test_a_closed_pull_request_below_leaves_the_stacked_story_to_a_person(repo, github) -> None:
+    state, claude, url = stacked(repo, github)
+    github.pull(url)["state"] = "CLOSED"
+    ship_lib.Flow(state).refresh()
+    api = story(state, "API-001")
+    assert api.status == StoryStatus.needs_human
+    assert "whose pull request was closed without a merge" in api.metadata["needs_human"]["reason"]
+    assert "stacked_on" not in api.metadata["git"]
+    assert ship_lib.Flow(state).refresh() == [], "said once"

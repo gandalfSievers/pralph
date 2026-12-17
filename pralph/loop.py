@@ -1110,6 +1110,7 @@ def run_implement_loop(
     max_budget_usd: float | None = None,
     tracker=None,
     wait: bool = True,
+    stack: bool | None = None,
 ) -> PhaseState:
     """Run the implementation loop.
 
@@ -1118,10 +1119,11 @@ def run_implement_loop(
     was re-prioritized, added, taken or closed there is respected.
 
     With a branch per story (see ``pralph.ship``) a story waits until the
-    stories it depends on are merged. When nothing else can be worked on the
+    stories it depends on are merged — with ``stack``, a story whose only unmerged
+    dependency has an open pull request is stacked on it. When nothing else can be worked on the
     loop waits for the open pull requests — or stops, with ``wait=False``.
     """
-    flow = ship_lib.Flow(state)
+    flow = ship_lib.Flow(state, stack=stack)
     session_worktrees = SessionWorktrees(state, own_dir=flow.settings.worktree_dir)
     try:
         return _run_implement_loop(
