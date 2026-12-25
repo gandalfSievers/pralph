@@ -32,6 +32,9 @@ _PAGE_SIZE = 250
 # How many levels of sub-issues ``issue_tree`` reads below a linked issue.
 _MAX_TREE_DEPTH = 5
 
+# How a listing marks a description it cut short ("… (truncated, use `get_issue` for full description)").
+_TRUNCATED_DESCRIPTION = "(truncated, use `get_issue`"
+
 # transport(tool name, arguments) → the tool's result, parsed.
 Transport = Callable[[str, dict], Any]
 
@@ -424,13 +427,37 @@ class LinearClient:
             "list_issues", "issues", project=project_id, limit=_PAGE_SIZE, fields=ISSUE_FIELDS, orderBy="createdAt",
         )
         # Archived issues are not listed; one in the trash is archived too, in case it is.
-        issues = [_flatten_issue(n) for n in nodes if not n.get("archivedAt")]
+        issues = [_flatten_issue(self._with_full_description(n)) for n in nodes if not n.get("archivedAt")]
         # Parents are named by identifier (ENG-12); everything else here works with IDs.
         by_identifier = {i["identifier"]: i["id"] for i in issues}
         for issue in issues:
             if issue["parent_id"]:
                 issue["parent_id"] = by_identifier.get(issue["parent_id"], issue["parent_id"])
         return issues
+
+    def _with_full_description(self, node: dict) -> dict:
+        """A listed issue with its whole description.
+
+        A listing cuts long descriptions short and says so at the end of the
+        text; the acceptance criteria are usually what gets lost. Such an issue
+        is read again by itself. The answer is kept for as long as the issue
+        is not updated, so a sync before every story does not read it again.
+        """
+        description = node.get("description") or ""
+        if _TRUNCATED_DESCRIPTION not in description[-200:]:
+            return node
+        key = (node.get("uuid") or node.get("id"), node.get("updatedAt"))
+        cache = self.__dict__.setdefault("_full_descriptions", {})
+        if key not in cache:
+            try:
+                found = self.call("get_issue", id=key[0], fields=["id", "description"]) or {}
+            except LinearError:
+                return node
+            full = found.get("description") if isinstance(found, dict) else None
+            if not full or _TRUNCATED_DESCRIPTION in full[-200:]:
+                return node
+            cache[key] = full
+        return {**node, "description": cache[key]}
 
     def issue(self, reference: str) -> dict | None:
         """One issue by ID or identifier (ENG-123), flattened; None if there is none."""
@@ -466,7 +493,7 @@ class LinearClient:
                 for node in nodes:
                     if node.get("archivedAt"):
                         continue
-                    child = _flatten_issue(node)
+                    child = _flatten_issue(self._with_full_description(node))
                     child["parent_id"] = parent["id"]
                     below.append(child)
             if not below:
