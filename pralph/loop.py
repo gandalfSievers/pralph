@@ -71,6 +71,21 @@ FOUNDATION_CATEGORIES = frozenset({
 })
 
 
+# How much of a text goes where. What is printed is cut with an ellipsis (_clip);
+# what is stored is cut plainly.
+_LINE_LIMIT = 120            # a status line: one story, one outcome
+_DETAIL_LIMIT = 300          # something a person has to read to act: an error, a reason, what changed
+_STORED_SUMMARY_LIMIT = 200  # the summary kept on a story
+_STORED_STATE_LIMIT = 500    # the last summary and the last error kept in the phase state
+
+
+def _clip(text: str, limit: int) -> str:
+    """*text* in at most *limit* characters; "…" marks where it was cut."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
 def _token_kwargs(cr: ClaudeResult | _Usage) -> dict:
     """Extract token fields from a ClaudeResult as keyword arguments for IterationResult."""
     return {
@@ -257,15 +272,15 @@ def _run_loop(
             if result.success:
                 ps.consecutive_errors = 0
                 ps.last_error = ""
-                ps.last_summary = result.raw_output[:500] if result.raw_output else result.impl_status
+                ps.last_summary = result.raw_output[:_STORED_STATE_LIMIT] if result.raw_output else result.impl_status
                 click.echo(click.style(f"  ✓ success", fg='green', bold=True) + f" (${result.cost_usd:.4f}, {result.duration:.1f}s)")
             elif result.error == "interrupted":
                 # User interrupted but chose to continue — don't count as error
                 click.echo(click.style(f"  ⏭ skipped (interrupted)", fg='yellow'))
             else:
                 ps.consecutive_errors += 1
-                ps.last_error = result.error[:500]
-                click.echo(click.style(f"  ✗ error:", fg='red', bold=True) + f" {result.error[:120]}")
+                ps.last_error = result.error[:_STORED_STATE_LIMIT]
+                click.echo(click.style(f"  ✗ error:", fg='red', bold=True) + f" {_clip(result.error, _LINE_LIMIT)}")
 
             if completion_fn(result, ps):
                 ps.completed = True
@@ -356,7 +371,7 @@ def _run_authoring_loop(
         parsed = parse_plan_output(result.result)
         summary = parsed.get("changes_summary", "")
         if summary:
-            click.echo(click.style("  Changes:", fg='blue') + f" {summary[:200]}")
+            click.echo(click.style("  Changes:", fg='blue') + f" {_clip(summary, _DETAIL_LIMIT)}")
 
         return IterationResult(
             iteration=i, phase=phase, mode="create" if i == 1 else "refine",
@@ -383,7 +398,7 @@ def _run_authoring_loop(
         parsed = parse_plan_output(result.result)
         summary = parsed.get("changes_summary", "")
         if summary:
-            click.echo(click.style("  Changes:", fg='blue') + f" {summary[:200]}")
+            click.echo(click.style("  Changes:", fg='blue') + f" {_clip(summary, _DETAIL_LIMIT)}")
         return IterationResult(
             iteration=ps.current_iteration, phase=phase, mode="resume",
             success=True, raw_output=result.result,
@@ -707,7 +722,7 @@ def run_add(
     )
 
     if not result.success:
-        click.echo(click.style(f"  Error: {result.error[:200]}", fg='red'))
+        click.echo(click.style(f"  Error: {_clip(result.error, _DETAIL_LIMIT)}", fg='red'))
         state.log_iteration(IterationResult(
             iteration=1, phase="add", mode="add",
             success=False, error=result.error, cost_usd=result.cost_usd,
@@ -783,7 +798,7 @@ def run_refine(
     )
 
     if not result.success:
-        click.echo(click.style(f"  Error: {result.error[:200]}", fg='red'))
+        click.echo(click.style(f"  Error: {_clip(result.error, _DETAIL_LIMIT)}", fg='red'))
         state.log_iteration(IterationResult(
             iteration=1, phase="refine", mode="refine",
             success=False, error=result.error, cost_usd=result.cost_usd,
@@ -1292,9 +1307,9 @@ def _run_implement_loop(
             click.echo(click.style(f"  Phase 1 group ({len(group)} stories):", fg='blue', bold=True) + f" {', '.join(group)}")
             if isinstance(reasoning, dict):
                 for sid, reason in reasoning.items():
-                    click.echo(f"    {click.style(sid, fg='blue')}: {reason[:80]}")
+                    click.echo(f"    {click.style(sid, fg='blue')}: {_clip(reason, _LINE_LIMIT)}")
             elif reasoning:
-                click.echo(f"    {str(reasoning)[:120]}")
+                click.echo(f"    {_clip(str(reasoning), _LINE_LIMIT)}")
 
             return IterationResult(
                 iteration=i, phase="implement", mode="phase1_analyze",
@@ -1400,7 +1415,7 @@ def _run_implement_loop(
                     **_token_kwargs(result),
                 )
             state.mark_story_status(
-                story.id, StoryStatus.error, summary=result.error[:200],
+                story.id, StoryStatus.error, summary=result.error[:_STORED_SUMMARY_LIMIT],
                 error_reason=result.error, error_output=result.result or "",
             )
             return IterationResult(
@@ -1424,7 +1439,7 @@ def _run_implement_loop(
             review_pending=next_step == "review", next_step=next_step,
         )
         status_color = 'green' if new_status == StoryStatus.implemented else 'yellow'
-        click.echo(f"  → {story.id}: {click.style(new_status.value, fg=status_color)} — {summary[:120]}")
+        click.echo(f"  → {story.id}: {click.style(new_status.value, fg=status_color)} — {_clip(summary, _LINE_LIMIT)}")
         if new_status == StoryStatus.error:
             _report_failure(state, story.id)
 
@@ -1489,7 +1504,7 @@ def _run_implement_loop(
 
         if not result.success:
             state.mark_story_status(
-                story.id, StoryStatus.error, summary=f"Resume failed: {result.error[:200]}",
+                story.id, StoryStatus.error, summary=f"Resume failed: {result.error[:_STORED_SUMMARY_LIMIT]}",
                 error_reason=f"Resume failed: {result.error}", error_output=result.result or "",
             )
             return IterationResult(
@@ -1512,7 +1527,7 @@ def _run_implement_loop(
             review_pending=next_step == "review", next_step=next_step,
         )
         status_color = 'green' if new_status == StoryStatus.implemented else 'yellow'
-        click.echo(f"  \u2192 {story.id}: {click.style(new_status.value, fg=status_color)} \u2014 {summary[:120]}")
+        click.echo(f"  \u2192 {story.id}: {click.style(new_status.value, fg=status_color)} \u2014 {_clip(summary, _LINE_LIMIT)}")
         if new_status == StoryStatus.error:
             _report_failure(state, story.id)
 
@@ -1617,7 +1632,7 @@ def _report_failure(state: StateManager, story_id: str) -> None:
     story = next((s for s in state.load_stories() if s.id == story_id), None)
     reason = str(story.metadata.get("error_reason") or "") if story is not None else ""
     first = reason.strip().splitlines()[0] if reason.strip() else "no reason recorded"
-    click.echo(click.style(f"    ✗ {first[:300]}", fg='red'))
+    click.echo(click.style(f"    ✗ {_clip(first, _DETAIL_LIMIT)}", fg='red'))
     where = "its Linear issue and 'pralph viewer'" if story is not None and story.metadata.get("linear") else "'pralph viewer'"
     click.echo(click.style(f"      The full reason is in {where}.", dim=True))
 
@@ -1645,7 +1660,7 @@ def _note_pause(state: StateManager, story: Story, status: StoryStatus, parsed: 
             s.metadata.pop("human_note", None)
 
         state.update_story(story.id, mutate, notify=False)
-        click.echo(click.style(f"  ⏸ {story.id} needs a person: ", fg='yellow', bold=True) + reason[:300])
+        click.echo(click.style(f"  ⏸ {story.id} needs a person: ", fg='yellow', bold=True) + _clip(reason, _DETAIL_LIMIT))
         where = ship_lib.work_location(story)
         if where:
             click.echo(f"    → {where}")
@@ -1672,7 +1687,7 @@ def _note_for_people(state: StateManager, story: Story, status: StoryStatus, par
 
     state.update_story(story.id, mutate, notify=False)
     if steps:
-        click.echo(click.style(f"  ✋ {story.id} leaves steps to people, on its pull request: ", fg='yellow') + steps[:300])
+        click.echo(click.style(f"  ✋ {story.id} leaves steps to people, on its pull request: ", fg='yellow') + _clip(steps, _DETAIL_LIMIT))
 
 
 def _report_flow_changes(changes: list[tuple[str, str, str, str]]) -> bool:
@@ -1685,7 +1700,7 @@ def _report_flow_changes(changes: list[tuple[str, str, str, str]]) -> bool:
 def _report_waiting(waiting: list[Story], blocked: dict[str, list[str]]) -> None:
     click.echo(click.style(f"  Waiting for {len(waiting)} {'story' if len(waiting) == 1 else 'stories'}:", bold=True))
     for story in waiting:
-        click.echo(f"    {click.style(story.id, fg='blue')}: {ship_lib.waiting_reason(story)[:200]}")
+        click.echo(f"    {click.style(story.id, fg='blue')}: {_clip(ship_lib.waiting_reason(story), _DETAIL_LIMIT)}")
         where = ship_lib.work_location(story) if story.status == StoryStatus.needs_human else ""
         if where:
             click.echo(f"      → {where}")
@@ -1830,7 +1845,7 @@ def _run_ship(
     if error:
         state.set_next_step(story.id, "")  # a failed ship step is tried again by hand, not by the next run
         flow.record_ship_failure(story, error)
-        click.echo(click.style(f"  ⚠ Not shipped: {error[:200]}", fg='yellow'))
+        click.echo(click.style(f"  ⚠ Not shipped: {_clip(error, _DETAIL_LIMIT)}", fg='yellow'))
         click.echo(f"    {story.id} stays implemented on {branch} — try again with: pralph ship -s {story.id}")
         return result
 
@@ -1940,7 +1955,7 @@ def _run_review(
         )
 
     if not result.success:
-        click.echo(click.style(f"  ⚠ Review failed (error): {result.error[:120]}", fg='yellow'))
+        click.echo(click.style(f"  ⚠ Review failed (error): {_clip(result.error, _LINE_LIMIT)}", fg='yellow'))
         if approve_on_error:
             click.echo(click.style("  → Auto-approving due to review error", fg='yellow'))
             state.notify_review_passed(story.id, error=result.error or "unknown error")
@@ -1954,7 +1969,7 @@ def _run_review(
     if approved:
         state.clear_review_feedback(story.id)
         state.notify_review_passed(story.id, feedback)
-        click.echo(click.style(f"  ✓ Review approved", fg='green', bold=True) + f" — {feedback[:120]}")
+        click.echo(click.style(f"  ✓ Review approved", fg='green', bold=True) + f" — {_clip(feedback, _LINE_LIMIT)}")
     else:
         # Build feedback text for the rework file
         feedback_lines = [f"# Review Feedback for {story.id}\n", f"**Summary:** {feedback}\n"]
@@ -1964,12 +1979,12 @@ def _run_review(
             feedback_lines.append(f"- **[{sev}]** {desc}")
         feedback_text = "\n".join(feedback_lines)
         state.write_review_feedback(story.id, feedback_text)
-        click.echo(click.style(f"  ✗ Review rejected", fg='red', bold=True) + f" — {feedback[:120]}")
+        click.echo(click.style(f"  ✗ Review rejected", fg='red', bold=True) + f" — {_clip(feedback, _LINE_LIMIT)}")
         for issue in issues:
             sev = issue.get("severity", "?")
             desc = issue.get("description", "")
             color = 'red' if sev in ("critical", "major") else 'yellow'
-            click.echo(f"    {click.style(f'[{sev}]', fg=color)} {desc[:100]}")
+            click.echo(f"    {click.style(f'[{sev}]', fg=color)} {_clip(desc, _LINE_LIMIT)}")
 
     return _ReviewResult(
         approved=approved,
@@ -2036,7 +2051,7 @@ def run_review(
     ps = PhaseState(phase="review", completed=True, total_cost_usd=result.cost_usd)
     if result.approved:
         if story.status == StoryStatus.rework:
-            state.mark_story_status(story.id, StoryStatus.implemented, summary=f"Review approved: {result.feedback}"[:200])
+            state.mark_story_status(story.id, StoryStatus.implemented, summary=f"Review approved: {result.feedback}"[:_STORED_SUMMARY_LIMIT])
         elif story.metadata.get("next_step") == "review":
             # The review an interrupted run still owed: the next run goes on with the ship step.
             state.set_next_step(story.id, _next_step(flow, story, review=False))
@@ -2135,10 +2150,10 @@ def _implement_single(
                 reason = "user_aborted" if result.error == "aborted" else "user_interrupted"
                 return PhaseState(phase="implement", completed=True, completion_reason=reason)
             state.mark_story_status(
-                story.id, StoryStatus.error, summary=result.error[:200],
+                story.id, StoryStatus.error, summary=result.error[:_STORED_SUMMARY_LIMIT],
                 error_reason=result.error, error_output=result.result or "",
             )
-            click.echo(f"  Error: {result.error[:200]}")
+            click.echo(f"  Error: {_clip(result.error, _DETAIL_LIMIT)}")
             return PhaseState(phase="implement", completed=True, completion_reason="error")
 
         parsed = parse_implement_output(result.result, result.messages)
@@ -2153,7 +2168,7 @@ def _implement_single(
             error_output=result.result if new_status == StoryStatus.error else "",
             review_pending=next_step == "review", next_step=next_step,
         )
-        click.echo(f"  → {story.id}: {new_status.value} — {summary[:120]}")
+        click.echo(f"  → {story.id}: {new_status.value} — {_clip(summary, _LINE_LIMIT)}")
         if new_status == StoryStatus.error:
             _report_failure(state, story.id)
 
@@ -2229,13 +2244,13 @@ def _run_compound_capture(
     )
 
     if not result.success:
-        click.echo(click.style(f"  Compound capture failed: {result.error[:120]}", fg='yellow'))
+        click.echo(click.style(f"  Compound capture failed: {_clip(result.error, _LINE_LIMIT)}", fg='yellow'))
         return _CompoundResult(cost_usd=result.cost_usd, **_token_kwargs(result))
 
     parsed = parse_compound_output(result.result, result.messages)
 
     if not parsed["captured"]:
-        click.echo(click.style(f"  Nothing notable: {parsed['reason'][:120]}", fg='yellow'))
+        click.echo(click.style(f"  Nothing notable: {_clip(parsed['reason'], _LINE_LIMIT)}", fg='yellow'))
         return _CompoundResult(cost_usd=result.cost_usd, **_token_kwargs(result))
 
     solutions = parsed.get("solutions", [])
