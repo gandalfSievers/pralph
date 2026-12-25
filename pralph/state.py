@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 import json
 import os
 import sys
@@ -211,11 +215,37 @@ def _index_lock(index_path: Path):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = lock_path.open("w")
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _lock_file(fd)
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        _unlock_file(fd)
         fd.close()
+
+
+def _lock_file(fd) -> None:
+    """Take an exclusive lock on the open file *fd*, waiting until it is free."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fd.seek(0)
+            # LK_LOCK gives up after about ten seconds: ask again until it is ours
+            msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)
+            return
+        except OSError:
+            continue
+
+
+def _unlock_file(fd) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    try:
+        fd.seek(0)
+        msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
 
 
 class _NegStr:

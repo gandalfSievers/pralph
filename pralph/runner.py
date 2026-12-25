@@ -386,6 +386,7 @@ def run_claude(
     assert proc.stderr is not None
 
     stdout_fd = proc.stdout.fileno()
+    read_chunk, chunks_pending = _chunk_reader(stdout_fd)
 
     # Start ESC key monitor
     monitor_state = _start_esc_monitor(proc)
@@ -487,14 +488,13 @@ def run_claude(
                 break
 
             # Wait for data with timeout so we can check the interrupt flag
-            ready, _, _ = select.select([stdout_fd], [], [], 0.3)
+            chunk = read_chunk(0.3)
 
-            if not ready:
-                if proc.poll() is not None:
+            if chunk is None:
+                if proc.poll() is not None and not chunks_pending():
                     break  # process ended
                 continue
 
-            chunk = os.read(stdout_fd, 8192)
             if not chunk:
                 break  # EOF
 
@@ -593,6 +593,46 @@ def run_claude(
         result.result = "\n\n".join(all_assistant_text)
     result.messages = all_assistant_text
     return result
+
+
+def _chunk_reader(fd: int):
+    """Return ``(read, pending)`` for the pipe *fd*.
+
+    ``read(timeout)`` gives the next bytes, ``b""`` at the end of the stream,
+    or None when nothing arrived in time. ``pending()`` says whether bytes are
+    still waiting. Windows cannot ``select`` on a pipe, so a thread reads it
+    there and hands the chunks over through a queue.
+    """
+    if os.name != "nt":
+        def read(timeout: float) -> bytes | None:
+            ready, _, _ = select.select([fd], [], [], timeout)
+            return os.read(fd, 8192) if ready else None
+
+        return read, lambda: False
+
+    import queue
+
+    chunks: queue.Queue[bytes] = queue.Queue()
+
+    def pump() -> None:
+        try:
+            while True:
+                data = os.read(fd, 8192)
+                chunks.put(data)
+                if not data:
+                    return
+        except OSError:
+            chunks.put(b"")
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def read(timeout: float) -> bytes | None:
+        try:
+            return chunks.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    return read, lambda: not chunks.empty()
 
 
 # ── ESC interrupt support ─────────────────────────────────────────────

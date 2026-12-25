@@ -13,6 +13,14 @@ PROJ_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 
 VENV="$PROJ_DIR/.venv"
 
+# A venv made by Windows Python (Git Bash) keeps its programs in Scripts/, not bin/
+VENV_BIN="$VENV/bin"
+PY_ARGS=(-I)
+if [[ -d "$VENV/Scripts" ]]; then
+    VENV_BIN="$VENV/Scripts"
+    PY_ARGS=(-I -X utf8)  # or prompts and state files are read as cp1252
+fi
+
 # Bootstrap venv if missing
 if [[ ! -d "$VENV" ]]; then
     echo "pralph: creating venv at $VENV ..." >&2
@@ -25,7 +33,11 @@ if [[ ! -d "$VENV" ]]; then
         fi
     done
     "$PYTHON" -m venv "$VENV"
-    "$VENV/bin/pip" install --quiet -e "$PROJ_DIR"
+    if [[ -d "$VENV/Scripts" ]]; then
+        VENV_BIN="$VENV/Scripts"
+        PY_ARGS=(-I -X utf8)
+    fi
+    "$VENV_BIN/python" -m pip install --quiet -e "$PROJ_DIR"
 fi
 
-exec "$VENV/bin/python" -I -m pralph "$@"
+exec "$VENV_BIN/python" "${PY_ARGS[@]}" -m pralph "$@"
