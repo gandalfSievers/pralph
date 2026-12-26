@@ -73,6 +73,8 @@ FOUNDATION_CATEGORIES = frozenset({
 
 # How much of a text goes where. What is printed is cut with an ellipsis (_clip);
 # what is stored is cut plainly.
+DEFAULT_REVIEW_TIMEOUT = 1800       # seconds a review may take in all
+DEFAULT_REVIEW_IDLE_TIMEOUT = 900   # seconds a review may be silent: longer than any one command it waits for
 _LINE_LIMIT = 120            # a status line: one story, one outcome
 _DETAIL_LIMIT = 300          # something a person has to read to act: an error, a reason, what changed
 _STORED_SUMMARY_LIMIT = 200  # the summary kept on a story
@@ -1910,6 +1912,24 @@ class _ReviewResult:
     aborted: bool = False  # the person aborted the review: there is no verdict, ``approved`` says nothing
 
 
+def review_timeouts(state: StateManager) -> tuple[int, int]:
+    """Seconds a review may take in all, and seconds it may be silent (see run_claude)."""
+    return (
+        ship_lib._positive(state.get_config("review_timeout", None), DEFAULT_REVIEW_TIMEOUT),
+        ship_lib._positive(state.get_config("review_idle_timeout", None), DEFAULT_REVIEW_IDLE_TIMEOUT),
+    )
+
+
+def _review_time_note(timeout: int, idle_timeout: int) -> str:
+    """Tell the reviewer its limits, so that it plans what it runs instead of being cut off."""
+    return (
+        "\n## Time\n\n"
+        f"This review is stopped, without a verdict, after {timeout // 60} minutes in all, "
+        f"or when it shows no output for {idle_timeout // 60} minutes, as while one command runs that long. "
+        "Start nothing that cannot finish within that, and give your verdict in time.\n"
+    )
+
+
 def _run_review(
     state: StateManager,
     story: Story,
@@ -1934,7 +1954,8 @@ def _run_review(
     """
     click.echo(click.style(f"  🔍 Reviewing: {story.id}", fg='magenta', bold=True))
 
-    review_prompt = assemble_review_prompt(state, story)
+    timeout, idle_timeout = review_timeouts(state)
+    review_prompt = assemble_review_prompt(state, story) + _review_time_note(timeout, idle_timeout)
     result = run_with_retry(
         review_prompt,
         model=model,
@@ -1942,7 +1963,8 @@ def _run_review(
         system_prompt=system_prompt,
         dangerously_skip_permissions=dangerously_skip_permissions,
         max_budget_usd=max_budget_usd,
-        timeout=600,
+        timeout=timeout,
+        idle_timeout=idle_timeout,
         verbose=verbose,
         project_dir=str(cwd or state.project_dir),
     )
@@ -1957,7 +1979,12 @@ def _run_review(
     if not result.success:
         click.echo(click.style(f"  ⚠ Review failed (error): {_clip(result.error, _LINE_LIMIT)}", fg='yellow'))
         if approve_on_error:
-            click.echo(click.style("  → Auto-approving due to review error", fg='yellow'))
+            click.echo(click.style(f"  → No verdict: {story.id} goes on without a review", fg='yellow'))
+            if result.error.startswith("timeout"):
+                click.echo(click.style(
+                    f"    the review had {timeout}s in all and {idle_timeout}s without output "
+                    "(review_timeout, review_idle_timeout in .pralph/config.json); "
+                    f"to review it now: pralph review -s {story.id}", dim=True))
             state.notify_review_passed(story.id, error=result.error or "unknown error")
         return None
 

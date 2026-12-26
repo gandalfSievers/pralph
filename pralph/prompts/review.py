@@ -25,6 +25,18 @@ guidelines below.
 4. Check for code quality issues, bugs, and missing edge cases
 5. Check that tests were added/updated where appropriate
 
+## Running tests
+
+The implementer ran the project's tests before handing this over. You review
+the change; you do not repeat that run.
+
+- Do not run the whole test suite, unless the project guidelines above say so.
+- Run a test only to settle a doubt that reading leaves open, and then only the
+  tests that the change touches: one file or one case, something that ends
+  within a few minutes.
+- Never start a long run in the background and wait for it.
+- If you could not check something without a long run, say so in your feedback.
+
 ## Review Criteria
 
 ### Must Pass (rejection if violated)

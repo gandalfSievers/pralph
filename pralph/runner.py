@@ -68,6 +68,7 @@ STORIES_TOOLS_EXTRACT = "Read,Glob,Grep"
 STORIES_TOOLS_RESEARCH = "Read,Glob,Grep,WebSearch,WebFetch"
 IMPLEMENT_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
 REVIEW_TOOLS = "Read,Glob,Grep,Bash"
+IDLE_TIMEOUT_ERROR = "timeout: no output"  # how the error of a session that went silent starts
 COMPOUND_TOOLS = "Read,Glob,Grep,Bash"
 ADD_TOOLS = "Read,Glob,Grep"
 IDEATE_TOOLS = "Read,Glob,Grep,WebSearch,WebFetch"
@@ -318,12 +319,20 @@ def run_claude(
     dangerously_skip_permissions: bool = False,
     max_budget_usd: float | None = None,
     timeout: int = 600,
+    idle_timeout: int | None = None,
     verbose: bool = False,
     project_dir: str | None = None,
     resume_session_id: str | None = None,
     session_id: str | None = None,
 ) -> ClaudeResult:
     """Invoke claude -p as a subprocess with streaming output.
+
+    Two limits end a session that does not end by itself. ``timeout`` is for
+    the whole session. ``idle_timeout`` is for one silence: the session is
+    stopped when it has printed nothing for that long, and every event starts
+    the wait again, so it catches a session that hangs however long the whole
+    of it may take. A session prints nothing while one of its commands runs,
+    so the limit has to be longer than the longest command it may wait for.
 
     Monitors stdin for ESC key — on press, stops the subprocess (SIGSTOP) and
     presents an interrupt menu (continue / take over / skip / abort).
@@ -398,6 +407,7 @@ def run_claude(
     final_result: dict | None = None
     all_assistant_text: list[str] = []  # accumulate all assistant text blocks
     deadline = time.monotonic() + timeout
+    last_output = time.monotonic()
     error_result: ClaudeResult | None = None
     buf = ""
 
@@ -425,6 +435,7 @@ def run_claude(
                         pass
                     timer_stop = _start_elapsed_timer(time.monotonic())
                     monitor_state = _start_esc_monitor(proc)
+                    last_output = time.monotonic()  # it was stopped, not silent
                     continue
                 elif choice == "takeover":
                     import click as _click
@@ -439,6 +450,7 @@ def run_claude(
                             resume_session_id=session_id,
                             dangerously_skip_permissions=dangerously_skip_permissions,
                             timeout=timeout,
+                            idle_timeout=idle_timeout,
                             verbose=verbose,
                             project_dir=project_dir,
                         )
@@ -487,6 +499,16 @@ def run_claude(
                 )
                 break
 
+            if idle_timeout and time.monotonic() - last_output > idle_timeout:
+                proc.kill()
+                proc.wait()
+                with _timer_lock:
+                    _clear_timer_line()
+                error_result = ClaudeResult(
+                    success=False, error=f"{IDLE_TIMEOUT_ERROR} for {idle_timeout}s", session_id=session_id,
+                )
+                break
+
             # Wait for data with timeout so we can check the interrupt flag
             chunk = read_chunk(0.3)
 
@@ -498,6 +520,7 @@ def run_claude(
             if not chunk:
                 break  # EOF
 
+            last_output = time.monotonic()
             buf += chunk.decode("utf-8", errors="replace")
 
             while "\n" in buf:
@@ -1023,6 +1046,12 @@ def run_with_retry(
             kwargs["timeout"] = original_timeout * 2
             kwargs.pop("session_id", None)  # avoid "already in use" on retry
             print(f"  [retry] timeout — retrying with {kwargs['timeout']}s", file=sys.stderr)
+            continue
+
+        if result.error.startswith(IDLE_TIMEOUT_ERROR) and attempt == 0:
+            # It hung: more time for the whole session would not have helped.
+            kwargs.pop("session_id", None)  # avoid "already in use" on retry
+            print(f"  [retry] {result.error} — retrying once", file=sys.stderr)
             continue
 
         if result.is_rate_limit and attempt < max_retries:
