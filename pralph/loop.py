@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -74,6 +75,7 @@ FOUNDATION_CATEGORIES = frozenset({
 # How much of a text goes where. What is printed is cut with an ellipsis (_clip);
 # what is stored is cut plainly.
 DEFAULT_REVIEW_TIMEOUT = 1800       # seconds a review may take in all
+DEFAULT_REVIEW_MAX_TIMEOUT = 3600   # seconds a review may take when it asks for more time (pralph more-time)
 DEFAULT_REVIEW_IDLE_TIMEOUT = 900   # seconds a review may be silent: longer than any one command it waits for
 _LINE_LIMIT = 120            # a status line: one story, one outcome
 _DETAIL_LIMIT = 300          # something a person has to read to act: an error, a reason, what changed
@@ -191,12 +193,8 @@ def _run_loop(
                 state.log_iteration(result)
                 ps.total_cost_usd += result.cost_usd
                 _clear_session_tracking(ps)
-                if result.error == "aborted":
-                    ps.completed = True
-                    ps.completion_reason = "user_aborted"
-                    state.save_phase_state(ps)
-                    click.echo(click.style(f"\n  Phase '{phase}' aborted by user", fg='yellow'))
-                    return ps
+                if result.error in _STOPS_THE_LOOP:
+                    return _stopped(state, ps, phase, result.error)
                 if result.success:
                     ps.consecutive_errors = 0
                 if completion_fn(result, ps):
@@ -264,12 +262,8 @@ def _run_loop(
             ps.total_cost_usd += result.cost_usd
 
             # User abort — stop immediately
-            if result.error == "aborted":
-                ps.completed = True
-                ps.completion_reason = "user_aborted"
-                state.save_phase_state(ps)
-                click.echo(click.style(f"\n  Phase '{phase}' aborted by user", fg='yellow'))
-                return ps
+            if result.error in _STOPS_THE_LOOP:
+                return _stopped(state, ps, phase, result.error)
 
             if result.success:
                 ps.consecutive_errors = 0
@@ -1450,13 +1444,13 @@ def _run_implement_loop(
 
         # Review on a fresh Claude instance, then the ship step: the project's own way
         # of opening a pull request for the reviewed branch
-        aborted = False
+        aborted = ""  # why the story got no verdict
         if new_status == StoryStatus.implemented:
             outcome = _finish_story(state, flow, story, workdir, next_step, usage, **claude)
             if outcome == "rework":
                 new_status = StoryStatus.rework
                 story_queue.clear()  # Force refresh to pick up rework story
-            aborted = outcome == "aborted"
+            aborted = _stop_reason(outcome)
 
         if new_status == StoryStatus.needs_human:
             story_queue.clear()  # stories that depend on it wait
@@ -1479,7 +1473,7 @@ def _run_implement_loop(
         return IterationResult(
             iteration=i, phase="implement", mode="implement",
             success=new_status != StoryStatus.error, impl_status=new_status.value,
-            error="aborted" if aborted else error,  # "aborted" stops the loop
+            error=aborted or error,  # no verdict stops the loop
             cost_usd=usage.cost_usd, story_id=story.id,
             **_token_kwargs(usage),
         )
@@ -1536,18 +1530,18 @@ def _run_implement_loop(
         usage = _Usage()
         usage.add(result)
 
-        aborted = False
+        aborted = ""
         if new_status == StoryStatus.implemented:
             outcome = _finish_story(state, flow, story, workdir, next_step, usage, **claude)
             if outcome == "rework":
                 new_status = StoryStatus.rework
-            aborted = outcome == "aborted"
+            aborted = _stop_reason(outcome)
 
         error = _failure_reason(parsed, result.result) if new_status == StoryStatus.error else ""
         return IterationResult(
             iteration=ps.current_iteration, phase="implement", mode="resume",
             success=new_status != StoryStatus.error, impl_status=new_status.value,
-            error="aborted" if aborted else error,  # "aborted" stops the loop
+            error=aborted or error,  # no verdict stops the loop
             cost_usd=usage.cost_usd, story_id=story.id,
             **_token_kwargs(usage),
         )
@@ -1737,18 +1731,19 @@ def _finish_story(
     between leaves it to the next one — see _unfinished_story().
 
     Returns '' when the story is through, ``rework`` if the review sent it
-    back, and ``aborted`` if the person aborted the review from the interrupt
-    menu. An aborted review is no verdict: the story still owes its review,
-    exactly as after a run that died in it, and nothing that follows a review
-    (the ship step, compound learning, the next story) may happen.
+    back, ``aborted`` if the person aborted the review from the interrupt
+    menu, and ``unreviewed`` if the review ran out of time. Neither of the
+    last two is a verdict: the story still owes its review, exactly as after
+    a run that died in it, and nothing that follows a review (the ship step,
+    compound learning, the next story) may happen. See _stop_reason().
     """
     if step == "review":
         verdict = _run_review(state, story, cwd=workdir, **claude)
         usage.add(verdict)
-        if verdict is not None and verdict.aborted:
+        if verdict is not None and (verdict.aborted or verdict.timed_out):
             click.echo(f"    {story.id} stays implemented and still owes its review — "
                        f"the next 'pralph implement' starts with it, or run: pralph review -s {story.id}")
-            return "aborted"
+            return "aborted" if verdict.aborted else "unreviewed"
         if verdict is not None and not verdict.approved:
             state.mark_story_status(story.id, StoryStatus.rework, summary="Review rejected")
             return "rework"
@@ -1757,6 +1752,25 @@ def _finish_story(
     if step == "ship":
         usage.add(_run_ship(state, flow, story, workdir, **claude))
     return ""
+
+
+def _stopped(state: StateManager, ps: PhaseState, phase: str, error: str) -> PhaseState:
+    """End the phase after an iteration that must not be followed by another one."""
+    ps.completed = True
+    ps.completion_reason = _STOPS_THE_LOOP[error]
+    state.save_phase_state(ps)
+    why = "aborted by user" if error == "aborted" else "stopped: a review ran out of time, and nothing goes on unreviewed"
+    click.echo(click.style(f"\n  Phase '{phase}' {why}", fg='yellow'))
+    return ps
+
+
+REVIEW_TIMEOUT = "review_timeout"  # an iteration's error, and why the run ended: a review ran out of time
+_STOPS_THE_LOOP = {"aborted": "user_aborted", REVIEW_TIMEOUT: REVIEW_TIMEOUT}  # error -> completion reason
+
+
+def _stop_reason(outcome: str) -> str:
+    """The error of an iteration whose story got no verdict: it stops the loop. '' otherwise."""
+    return {"aborted": "aborted", "unreviewed": REVIEW_TIMEOUT}.get(outcome, "")
 
 
 def _unfinished_story(state: StateManager) -> Story | None:
@@ -1795,7 +1809,7 @@ def _finish_unfinished(
     return IterationResult(
         iteration=iteration, phase="implement", mode="finish", success=True,
         impl_status=(StoryStatus.rework if outcome == "rework" else StoryStatus.implemented).value,
-        error="aborted" if outcome == "aborted" else "",  # "aborted" stops the loop
+        error=_stop_reason(outcome),  # stops the loop
         cost_usd=usage.cost_usd, story_id=story.id, **_token_kwargs(usage),
     )
 
@@ -1910,24 +1924,43 @@ class _ReviewResult:
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
     aborted: bool = False  # the person aborted the review: there is no verdict, ``approved`` says nothing
+    timed_out: bool = False  # the review ran out of time: no verdict either
 
 
-def review_timeouts(state: StateManager) -> tuple[int, int]:
-    """Seconds a review may take in all, and seconds it may be silent (see run_claude)."""
+def review_timeouts(state: StateManager) -> tuple[int, int, int]:
+    """Seconds a review may take in all, may be silent, and may take at most when it asks for more.
+
+    See run_claude for what each one ends.
+    """
+    timeout = ship_lib._positive(state.get_config("review_timeout", None), DEFAULT_REVIEW_TIMEOUT)
     return (
-        ship_lib._positive(state.get_config("review_timeout", None), DEFAULT_REVIEW_TIMEOUT),
+        timeout,
         ship_lib._positive(state.get_config("review_idle_timeout", None), DEFAULT_REVIEW_IDLE_TIMEOUT),
+        max(timeout, ship_lib._positive(state.get_config("review_max_timeout", None), DEFAULT_REVIEW_MAX_TIMEOUT)),
     )
 
 
-def _review_time_note(timeout: int, idle_timeout: int) -> str:
+def _review_time_note(timeout: int, idle_timeout: int, max_timeout: int) -> str:
     """Tell the reviewer its limits, so that it plans what it runs instead of being cut off."""
-    return (
+    note = (
         "\n## Time\n\n"
-        f"This review is stopped, without a verdict, after {timeout // 60} minutes in all, "
-        f"or when it shows no output for {idle_timeout // 60} minutes, as while one command runs that long. "
-        "Start nothing that cannot finish within that, and give your verdict in time.\n"
+        f"This review is stopped, without a verdict, after {timeout // 60} minutes in all. "
+        "Start nothing that cannot finish within that, and give your verdict in time.\n\n"
+        f"It is also stopped when it shows no output for {idle_timeout // 60} minutes. A command in the "
+        "foreground may take longer than that when you give the Bash call a `timeout` that covers it.\n"
     )
+    if max_timeout > timeout:
+        python = sys.executable.replace("\\", "/")
+        note += (
+            "\nIf one targeted check needs more than the time that is left, ask before you start it:\n\n"
+            "```\n"
+            f'"{python}" -m pralph more-time <minutes> "<what you are about to run>"\n'
+            "```\n\n"
+            "It makes sure you have that many minutes from then on, and answers with what you got. "
+            f"The most a review can have is {max_timeout // 60} minutes from its start. "
+            "This is for a check that settles a doubt, not for running everything.\n"
+        )
+    return note
 
 
 def _run_review(
@@ -1944,9 +1977,13 @@ def _run_review(
 ) -> _ReviewResult | None:
     """Run a review on a freshly implemented story. Returns None on review error.
 
-    Inside the implementation loop a reviewer that fails must not hold the
-    story back, so the story counts as approved (``approve_on_error``). A
-    review that was asked for by itself reports the failure instead.
+    Inside the implementation loop a reviewer that breaks must not hold the
+    story back, so the story goes on without a verdict (``approve_on_error``).
+    A review that was asked for by itself reports the failure instead.
+
+    A review that ran out of time is different: the reviewer worked, and was
+    not done. Like an aborted one it is never an approval: the result says
+    ``timed_out``.
 
     A review the person aborted from the interrupt menu is not a reviewer
     that failed. It is never an approval: the result says ``aborted`` and
@@ -1954,8 +1991,8 @@ def _run_review(
     """
     click.echo(click.style(f"  🔍 Reviewing: {story.id}", fg='magenta', bold=True))
 
-    timeout, idle_timeout = review_timeouts(state)
-    review_prompt = assemble_review_prompt(state, story) + _review_time_note(timeout, idle_timeout)
+    timeout, idle_timeout, max_timeout = review_timeouts(state)
+    review_prompt = assemble_review_prompt(state, story) + _review_time_note(timeout, idle_timeout, max_timeout)
     result = run_with_retry(
         review_prompt,
         model=model,
@@ -1965,6 +2002,7 @@ def _run_review(
         max_budget_usd=max_budget_usd,
         timeout=timeout,
         idle_timeout=idle_timeout,
+        max_timeout=max_timeout,
         verbose=verbose,
         project_dir=str(cwd or state.project_dir),
     )
@@ -1976,15 +2014,23 @@ def _run_review(
             cost_usd=result.cost_usd, **_token_kwargs(result),
         )
 
+    if not result.success and result.error.startswith("timeout"):
+        # It ran out of time, twice. That says nothing about the story, so it is
+        # never an approval, wherever the review was asked for.
+        click.echo(click.style(f"  ⏱ Review ran out of time ({result.error})", fg='yellow', bold=True)
+                   + f" — no verdict for {story.id}")
+        click.echo(click.style(
+            f"    it had {timeout}s in all, {max_timeout}s at most, and {idle_timeout}s without output "
+            "(review_timeout, review_max_timeout, review_idle_timeout in .pralph/config.json)", dim=True))
+        return _ReviewResult(
+            approved=False, feedback="", issues=[], timed_out=True,
+            cost_usd=result.cost_usd, **_token_kwargs(result),
+        )
+
     if not result.success:
         click.echo(click.style(f"  ⚠ Review failed (error): {_clip(result.error, _LINE_LIMIT)}", fg='yellow'))
         if approve_on_error:
             click.echo(click.style(f"  → No verdict: {story.id} goes on without a review", fg='yellow'))
-            if result.error.startswith("timeout"):
-                click.echo(click.style(
-                    f"    the review had {timeout}s in all and {idle_timeout}s without output "
-                    "(review_timeout, review_idle_timeout in .pralph/config.json); "
-                    f"to review it now: pralph review -s {story.id}", dim=True))
             state.notify_review_passed(story.id, error=result.error or "unknown error")
         return None
 
@@ -2070,9 +2116,10 @@ def run_review(
         flow.restore()
     if result is None:
         return PhaseState(phase="review", completed=True, completion_reason="review_error")
-    if result.aborted:
+    if result.aborted or result.timed_out:
         # No verdict: the story keeps its status, and a review it owed stays owed.
-        return PhaseState(phase="review", completed=True, completion_reason="user_aborted",
+        return PhaseState(phase="review", completed=True,
+                          completion_reason="user_aborted" if result.aborted else REVIEW_TIMEOUT,
                           total_cost_usd=result.cost_usd)
 
     ps = PhaseState(phase="review", completed=True, total_cost_usd=result.cost_usd)
@@ -2203,8 +2250,9 @@ def _implement_single(
         if new_status != StoryStatus.implemented:
             break
         outcome = _finish_story(state, flow, story, workdir, next_step, _Usage(), **claude)
-        if outcome == "aborted":
-            return PhaseState(phase="implement", completed=True, completion_reason="user_aborted")
+        if _stop_reason(outcome):
+            return PhaseState(phase="implement", completed=True,
+                              completion_reason=_STOPS_THE_LOOP[_stop_reason(outcome)])
         if outcome != "rework":
             break
 

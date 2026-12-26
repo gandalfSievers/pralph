@@ -13,6 +13,8 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+from pralph import session_time
+
 try:
     import termios
     import tty
@@ -320,6 +322,7 @@ def run_claude(
     max_budget_usd: float | None = None,
     timeout: int = 600,
     idle_timeout: int | None = None,
+    max_timeout: int | None = None,
     verbose: bool = False,
     project_dir: str | None = None,
     resume_session_id: str | None = None,
@@ -332,7 +335,12 @@ def run_claude(
     stopped when it has printed nothing for that long, and every event starts
     the wait again, so it catches a session that hangs however long the whole
     of it may take. A session prints nothing while one of its commands runs,
-    so the limit has to be longer than the longest command it may wait for.
+    so a command that states a longer time of its own (the ``timeout`` of a
+    Bash call) may be silent for that long.
+
+    With ``max_timeout`` the session can ask for more time for the whole
+    (``pralph more-time``, see session_time), up to that many seconds from
+    its start.
 
     Monitors stdin for ESC key — on press, stops the subprocess (SIGSTOP) and
     presents an interrupt menu (continue / take over / skip / abort).
@@ -369,6 +377,13 @@ def run_claude(
     if verbose:
         _print_debug(cmd, prompt)
 
+    # The session can only ask for more time when there is more to give.
+    control = None
+    env = None
+    if max_timeout and max_timeout > timeout:
+        control = session_time.open_control(timeout, max_timeout)
+        env = {**os.environ, session_time.ENV: str(control)}
+
     try:
         proc = subprocess.Popen(
             cmd,
@@ -377,8 +392,10 @@ def run_claude(
             stderr=subprocess.PIPE,
             text=True,
             cwd=cwd,
+            env=env,
         )
     except FileNotFoundError:
+        _remove(control)
         return ClaudeResult(
             success=False,
             error="claude CLI not found — install it: https://docs.anthropic.com/en/docs/claude-code",
@@ -408,6 +425,8 @@ def run_claude(
     all_assistant_text: list[str] = []  # accumulate all assistant text blocks
     deadline = time.monotonic() + timeout
     last_output = time.monotonic()
+    waiting_for: dict[str, float] = {}  # running commands that stated a time of their own -> seconds
+    control_seen = _mtime(control)
     error_result: ClaudeResult | None = None
     buf = ""
 
@@ -451,6 +470,7 @@ def run_claude(
                             dangerously_skip_permissions=dangerously_skip_permissions,
                             timeout=timeout,
                             idle_timeout=idle_timeout,
+                            max_timeout=max_timeout,
                             verbose=verbose,
                             project_dir=project_dir,
                         )
@@ -489,6 +509,21 @@ def run_claude(
                         session_id=session_id, interrupted=True,
                     )
 
+            if control is not None and _mtime(control) != control_seen:
+                granted = session_time.read(control)
+                if granted is not None:  # else it is being written: look again next time
+                    control_seen = _mtime(control)
+                    deadline = time.monotonic() + (granted["deadline"] - time.time())
+                    asked = (granted.get("requests") or [{}])[-1]
+                    with _timer_lock:
+                        _clear_timer_line()
+                        print(
+                            f"  ⏱ more time: {max(0, int(deadline - time.monotonic())) // 60} min left"
+                            f" — asked for {asked.get('minutes', '?')} min: {asked.get('reason', '')}",
+                            file=sys.stderr,
+                        )
+                        _reset_timer()
+
             if time.monotonic() > deadline:
                 proc.kill()
                 proc.wait()
@@ -499,13 +534,14 @@ def run_claude(
                 )
                 break
 
-            if idle_timeout and time.monotonic() - last_output > idle_timeout:
+            idle_limit = max([idle_timeout or 0, *waiting_for.values()])
+            if idle_timeout and time.monotonic() - last_output > idle_limit:
                 proc.kill()
                 proc.wait()
                 with _timer_lock:
                     _clear_timer_line()
                 error_result = ClaudeResult(
-                    success=False, error=f"{IDLE_TIMEOUT_ERROR} for {idle_timeout}s", session_id=session_id,
+                    success=False, error=f"{IDLE_TIMEOUT_ERROR} for {int(idle_limit)}s", session_id=session_id,
                 )
                 break
 
@@ -540,6 +576,7 @@ def run_claude(
                     continue
 
                 etype = event.get("type", "")
+                _note_commands(event, waiting_for)
 
                 if etype == "result":
                     final_result = event
@@ -581,6 +618,7 @@ def run_claude(
                 monitor_state[3].close()
             except OSError:
                 pass
+        _remove(control)
 
     if error_result:
         return error_result
@@ -616,6 +654,51 @@ def run_claude(
         result.result = "\n\n".join(all_assistant_text)
     result.messages = all_assistant_text
     return result
+
+
+_COMMAND_MARGIN = 60  # seconds between the end of a command and the session saying so
+
+
+def _note_commands(event: dict, waiting_for: dict[str, float]) -> None:
+    """Keep ``waiting_for`` to the commands that run now and stated a time of their own.
+
+    A Bash call in the foreground says how long it may take (``timeout``, in
+    milliseconds). The session prints nothing until it is over, so that is a
+    silence it may have. A call in the background returns at once.
+    """
+    msg = event.get("message")
+    if not isinstance(msg, dict):
+        return
+    content = msg.get("content")
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_use" and block.get("name") == "Bash":
+            inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+            stated = inp.get("timeout")
+            if isinstance(stated, (int, float)) and stated > 0 and not inp.get("run_in_background"):
+                waiting_for[str(block.get("id", ""))] = stated / 1000 + _COMMAND_MARGIN
+        elif block.get("type") == "tool_result":
+            waiting_for.pop(str(block.get("tool_use_id", "")), None)
+
+
+def _mtime(path) -> float | None:
+    if path is None:
+        return None
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _remove(path) -> None:
+    if path is None:
+        return
+    for leftover in (path, path.with_suffix(".tmp")):
+        try:
+            os.unlink(leftover)
+        except OSError:
+            pass
 
 
 def _chunk_reader(fd: int):
@@ -1044,6 +1127,8 @@ def run_with_retry(
         if result.error == "timeout" and attempt == 0:
             original_timeout = kwargs.get("timeout", 600)
             kwargs["timeout"] = original_timeout * 2
+            if kwargs.get("max_timeout"):  # the ceiling is one for every attempt
+                kwargs["timeout"] = min(kwargs["timeout"], kwargs["max_timeout"])
             kwargs.pop("session_id", None)  # avoid "already in use" on retry
             print(f"  [retry] timeout — retrying with {kwargs['timeout']}s", file=sys.stderr)
             continue

@@ -235,6 +235,8 @@ def status_class(story: Story) -> str:
     """Workflow state class a story's status stands for."""
     if story.status == StoryStatus.implemented and _on_branch(story):
         return "started"  # implemented on its own branch: not done before it is merged
+    if story.status == StoryStatus.implemented and story.metadata.get("next_step") == "review":
+        return "started"  # it still owes its review (aborted, out of time, or the run died): not done yet
     return _STATUS_CLASS[story.status]
 
 
@@ -1279,6 +1281,9 @@ class LinearSync:
             elif event == "reviewed":
                 held = self._awaiting_review.pop(story.id, None)
                 if held is not None and story.status == StoryStatus.implemented:
+                    # This is the verdict: the review it is still noted to owe is over.
+                    if story.metadata.get("next_step") == "review":
+                        story.metadata.pop("next_step")
                     self._sync_ticket(story, {**held, "review": info})
         except LinearError as e:
             self._warn(f"{story.id} not synced ({e}) — will be retried on the next pull")

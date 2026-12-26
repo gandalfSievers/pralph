@@ -74,7 +74,15 @@ Aborting from the ESC menu while a story is being reviewed is not a verdict. The
 
 A session may make a [git worktree](https://git-scm.com/docs/git-worktree) for itself, to build and test in a clean copy. pralph notes the worktrees that appear while its sessions run and removes one after the story, as soon as nothing is lost with it: nothing in it is uncommitted or untracked, and its commits are in the checkout (as they are, or applied or cherry-picked). Build output that git ignores goes with it. A worktree that still holds work stays and is looked at again after every story and by the next run; pralph says once why it kept it. Worktrees that existed before the run, locked ones (`git worktree lock`) and the story worktrees of [a branch per story](#a-branch-per-story-worktrees-pull-requests-merges) are never touched. `"keep_session_worktrees": true` switches this off.
 
-A review has two time limits, and both are there to end a reviewer that hangs, not to judge the work: `review_timeout` for the whole review and `review_idle_timeout` for one silence (see [Configuration](#configuration)). The reviewer is told both, and told not to repeat the whole test suite that the implementation already ran; say otherwise in `.pralph/review-prompt.md` if your suite is quick. A reviewer that runs out of time, or fails in another way, gives no verdict: inside the loop the story goes on unreviewed, and pralph says so and how to review it by hand.
+A review has time limits, and they are there to end a reviewer that hangs, not to judge the work (all in [Configuration](#configuration)):
+
+- `review_timeout` for the whole review.
+- `review_idle_timeout` for one silence. Every output starts that wait again. A command that the reviewer runs in the foreground with a time of its own (the `timeout` of the Bash call) may be silent for that long.
+- A reviewer that is about to run one check that needs more than it has left asks for it: `pralph more-time <minutes> "<reason>"` makes sure it has that many minutes from then on, up to `review_max_timeout` from the start of the review. pralph prints each request.
+
+The reviewer is told all of this, and told not to repeat the whole test suite that the implementation already ran; say otherwise in `.pralph/review-prompt.md` if your suite is quick.
+
+A review that runs out of time, after one more attempt, is not a verdict, exactly like one that was aborted. The story stays `implemented` and still owes its review, nothing is shipped, and the run ends there: the next run starts with that review. Only a reviewer that breaks in another way lets the story go on unreviewed, and pralph says so.
 
 `pralph review --story-id AUTH-001` runs the reviewer by itself on a story that is already implemented — after changing `.pralph/review-prompt.md`, or after fixing something by hand. A rejection puts the story into rework, and `pralph implement --story-id AUTH-001` continues from the feedback.
 
@@ -331,6 +339,7 @@ And pralph reports back on the ticket:
 | Starts a story | Issue → In Progress (and its parent issue, if not started yet) |
 | Implements it and the review passes | Issue → Done, comment with the summary, changed files and review verdict. The parent closes with its last sub-issue |
 | Implements it but the reviewer itself fails | As above, and the comment says the story was **not reviewed** and why |
+| Implements it but the review runs out of time | Stays In Progress until a later review gives a verdict |
 | Review rejects it | Stays In Progress, comment with the review feedback |
 | Fails | Stays In Progress, comment with the error. Move it to Todo (or run `pralph reset-errors`) to retry |
 | Ship step fails | Stays In Progress, comment with the reason. `pralph ship -s ID` tries again |
@@ -864,8 +873,9 @@ pralph uses JSON config files for persistent settings. Config is resolved in ord
 | `branch_per_story` | `bool` | `false` | A branch per story without worktrees (also on with `worktree_dir` or `.pralph/ship.md`) |
 | `base_branch` | `string` | remote default | Branch that story branches start from and are merged into |
 | `ship_timeout` | `int` | `3600` | Seconds the ship step may run |
-| `review_timeout` | `int` | `1800` | Seconds a review may take in all. After a first timeout it is run once more with twice that |
-| `review_idle_timeout` | `int` | `900` | Seconds a review may go without output before it counts as hanging. Every output starts the wait again. A session is silent while one of its commands runs, so keep this above the longest command a reviewer may wait for |
+| `review_timeout` | `int` | `1800` | Seconds a review may take in all. After a first timeout it is run once more with twice that, at most `review_max_timeout` |
+| `review_max_timeout` | `int` | `3600` | Seconds a review may take when it asks for more time with `pralph more-time`. Not above `review_timeout`: the reviewer cannot ask |
+| `review_idle_timeout` | `int` | `900` | Seconds a review may go without output before it counts as hanging. Every output starts the wait again, and a foreground command that states a longer time of its own gets that |
 | `merge_poll_interval` | `int` | `300` | Seconds between looks at the open pull requests while waiting |
 | `review_bot` | `object` | — | `{"author": "<login>", "passes_with": "Score: 10/10", "max_rounds": 3, "check": "<check name>"}`: a pull request comment by that login without `passes_with` sends the story back to rework; with `check`, a bot that finished on the last push without a verdict is re-run once |
 | `auto_merge` | `bool` or `object` | off | `true` or `{"min_approvals": 1, "require_bot": <on with a review_bot>, "min_score": 9, "score_pattern": "<regex>", "method": "squash"}` (`squash`, `merge` or `rebase`): merge a clean pull request [once it is approved](#a-branch-per-story-worktrees-pull-requests-merges), and passed or scored high enough by the `review_bot` if one is required |

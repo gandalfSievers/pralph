@@ -1932,6 +1932,29 @@ class TestSingleIssue:
         assert fake.state_of("Attach images") == "Done"
         assert "implemented this story" in fake.comments_on("Attach images")[0]
 
+    def test_review_that_ran_out_of_time_leaves_the_ticket_in_progress(self, state, fake) -> None:
+        root = fake.add_issue("Attach images", in_project=False)
+        sync = issue_sync(state, fake, root["identifier"])
+
+        def run(prompt: str, **kwargs) -> ClaudeResult:
+            if "# Code Review Mode" in prompt:
+                return ClaudeResult(success=False, error="timeout")
+            return ClaudeResult(success=True, result=json.dumps({"status": "implemented", "summary": "Built it"}))
+
+        with patch("pralph.loop.run_with_retry", side_effect=run):
+            ps = run_implement_loop(state, story_id=root["identifier"], cooldown=0, phase1=False, tracker=sync)
+        assert ps.completion_reason == "review_timeout"
+        assert fake.state_of("Attach images") == "In Progress"
+        # Nor does a later look at the tickets close it: it still owes its review.
+        issue_sync(state, fake, root["identifier"]).pull()
+        assert fake.state_of("Attach images") == "In Progress"
+
+        patcher, implemented = fake_claude()
+        with patcher:
+            run_implement_loop(state, story_id=root["identifier"], cooldown=0, phase1=False,
+                               tracker=issue_sync(state, fake, root["identifier"]))
+        assert fake.state_of("Attach images") == "Done"
+
     def test_sub_issues_are_the_work_and_close_the_issue(self, state, fake) -> None:
         fake.add_issue("Attach images", in_project=False)
         fake.add_issue("Storage and scan", parent="Attach images", in_project=False)

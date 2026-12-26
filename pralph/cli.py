@@ -8,6 +8,7 @@ import click
 from pralph import __version__
 from pralph import linear_oauth
 from pralph import linear_sync
+from pralph import session_time
 from pralph import ship as ship_lib
 from pralph import spec as spec_lib
 from pralph.linear import LinearClient, LinearError
@@ -642,6 +643,28 @@ def review(ctx, story_id):
         click.echo(click.style("  Next:", dim=True) + click.style(f" pralph implement --story-id {story_id}", fg='cyan')
                    + click.style(" reworks it with this feedback", dim=True))
     if ps.completion_reason != "review_approved":
+        sys.exit(1)
+
+
+@main.command("more-time")
+@click.argument("minutes", type=click.FloatRange(min=0, min_open=True))
+@click.argument("reason", nargs=-1, required=True)
+def more_time(minutes, reason):
+    """For a session that pralph runs: make sure it has MINUTES from now on.
+
+    A session with a time limit (a review) runs this before it starts
+    something that needs longer than it has left. The answer says how much
+    it got: there is a ceiling. Exits with 1 when it got less than it asked for.
+    """
+    control = os.environ.get(session_time.ENV, "")
+    if not control:
+        click.echo("This is not a pralph session whose time can be changed: nothing was done.")
+        sys.exit(1)
+    from pathlib import Path
+
+    granted, answer = session_time.request(Path(control), minutes, " ".join(reason))
+    click.echo(answer)
+    if not granted:
         sys.exit(1)
 
 
