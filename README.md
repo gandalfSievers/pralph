@@ -34,7 +34,7 @@ pralph is inspired by the official [Ralph](https://github.com/anthropics/claude-
 
 - **External orchestration** — pralph launches Claude Code invocations as child processes, managing sessions, streaming output, and coordinating multi-phase workflows from the outside.
 - **Phase state persistence** — All state (design docs, stories, run logs) is tracked in a `.pralph/` directory, surviving across sessions and crashes.
-- **Interactive takeover** — Press ESC during any Claude execution to drop into an interactive Claude Code session and resume manually.
+- **Interactive takeover** — Press ESC during any Claude execution to drop into an interactive Claude Code session and resume manually. On Windows this works in a console (Windows Terminal, cmd, PowerShell, Git Bash with the console of Windows, `winpty`) and in mintty (Git Bash, MSYS2, Cygwin; it needs `stty` on the PATH). `SIGHUP` does not exist there: use **Reload stories** in the menu.
 
 > **Token usage warning:** pralph orchestrates multiple Claude Code sessions in a loop, each consuming tokens. A single `implement` run across a full backlog can use a significant amount of tokens. Use `--max-budget-usd` and `--max-iterations` to set limits, and monitor your usage.
 

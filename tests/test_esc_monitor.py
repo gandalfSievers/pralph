@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import termios
 import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+termios = pytest.importorskip("termios")  # the monitor of Windows is tested in test_windows_keys.py
 
 from pralph.runner import _start_esc_monitor, _stop_esc_monitor
 

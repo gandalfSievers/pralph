@@ -13,7 +13,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from pralph import session_time
+from pralph import session_time, win_keys
 
 try:
     import termios
@@ -284,6 +284,16 @@ def story_reload_requests():
             restore()
 
 
+def _keyboard_file() -> str:
+    """What to open for the keyboard when stdin is not it. Raises OSError when there is nothing."""
+    if os.name != "nt":
+        return "/dev/tty"
+    name = win_keys.keyboard_file()
+    if name is None:  # stdin is the keyboard already (a pty), or there is none
+        raise OSError("no keyboard besides stdin")
+    return name
+
+
 @contextmanager
 def _stdin_from_tty():
     """Temporarily point ``sys.stdin`` at /dev/tty when stdin isn't a TTY.
@@ -297,11 +307,12 @@ def _stdin_from_tty():
     Note: this only affects Python-level ``sys.stdin``. Subprocesses inherit
     file descriptor 0 directly and need ``stdin=...`` passed to ``Popen``.
     """
-    if sys.stdin.isatty():
+    # On Windows isatty() is also true for NUL, so there _keyboard_file() decides.
+    if os.name != "nt" and sys.stdin.isatty():
         yield
         return
     try:
-        tty_fh = open("/dev/tty", "r")  # noqa: SIM115
+        tty_fh = open(_keyboard_file(), "r")  # noqa: SIM115
     except OSError:
         yield
         return
@@ -463,10 +474,7 @@ def run_claude(
                         pass
 
                 if choice == "continue":
-                    try:
-                        proc.send_signal(signal.SIGCONT)
-                    except OSError:
-                        pass
+                    _resume_process(proc)
                     timer_stop = _start_elapsed_timer(time.monotonic())
                     monitor_state = _start_esc_monitor(proc)
                     last_output = time.monotonic()  # it was stopped, not silent
@@ -771,6 +779,8 @@ def _start_esc_monitor(
     Returns (interrupted, stop, old_settings, tty_file) or None.
     tty_file is non-None when /dev/tty was opened because stdin is not a TTY.
     """
+    if os.name == "nt":
+        return _start_windows_esc_monitor(proc)
     if not _HAS_TERMIOS:
         return None
 
@@ -804,10 +814,7 @@ def _start_esc_monitor(
                     ch = os.read(input_fd, 1)
                     if ch == b"\x1b":
                         interrupted.set()
-                        try:
-                            proc.send_signal(signal.SIGSTOP)
-                        except OSError:
-                            pass
+                        _pause_process(proc)
                         return
         except (OSError, ValueError):
             pass
@@ -817,6 +824,59 @@ def _start_esc_monitor(
     return interrupted, stop, old_settings, tty_file
 
 
+class _WindowsKeys:
+    """What _stop_esc_monitor needs on Windows, in the place of the terminal settings."""
+
+    def __init__(self, keys, thread: threading.Thread) -> None:
+        self.keys = keys
+        self.thread = thread
+
+
+def _start_windows_esc_monitor(proc: subprocess.Popen):
+    """The same monitor for Windows: see win_keys for the terminals it knows."""
+    keys = win_keys.keys()
+    if keys is None or not keys.start():
+        return None
+
+    interrupted = threading.Event()
+    stop = threading.Event()
+
+    def monitor() -> None:
+        try:
+            while not stop.wait(0.1):
+                if keys.pressed() == win_keys.ESC:
+                    interrupted.set()
+                    _pause_process(proc)
+                    return
+        except (OSError, ValueError):
+            pass
+
+    t = threading.Thread(target=monitor, daemon=True)
+    t.start()
+    return interrupted, stop, _WindowsKeys(keys, t), None
+
+
+def _pause_process(proc: subprocess.Popen) -> None:
+    """Stop the session where it is, for as long as the menu is shown."""
+    try:
+        if os.name == "nt":
+            win_keys.suspend(proc)
+        else:
+            proc.send_signal(signal.SIGSTOP)
+    except (OSError, ValueError):
+        pass
+
+
+def _resume_process(proc: subprocess.Popen) -> None:
+    try:
+        if os.name == "nt":
+            win_keys.resume(proc)
+        else:
+            proc.send_signal(signal.SIGCONT)
+    except (OSError, ValueError):
+        pass
+
+
 def _stop_esc_monitor(
     monitor_state: tuple[threading.Event, threading.Event, list, "io.BufferedReader | None"] | None,
 ) -> None:
@@ -824,6 +884,12 @@ def _stop_esc_monitor(
     if monitor_state is None:
         return
     _, stop, old_settings, tty_file = monitor_state
+    if isinstance(old_settings, _WindowsKeys):
+        stop.set()
+        old_settings.thread.join(timeout=2)  # it must not take a key that is meant for the menu
+        old_settings.keys.drain()  # what was typed besides the ESC
+        old_settings.keys.restore()
+        return
     stop.set()
     try:
         if tty_file is not None:
@@ -848,11 +914,12 @@ def _handle_interrupt(
     import click
 
     # Flush any stale input from the ESC detection
-    try:
-        flush_fd = tty_file.fileno() if tty_file is not None else sys.stdin.fileno()
-        termios.tcflush(flush_fd, termios.TCIFLUSH)
-    except (OSError, ValueError):
-        pass
+    if _HAS_TERMIOS:  # on Windows _stop_esc_monitor has done it
+        try:
+            flush_fd = tty_file.fileno() if tty_file is not None else sys.stdin.fileno()
+            termios.tcflush(flush_fd, termios.TCIFLUSH)
+        except (OSError, ValueError):
+            pass
 
     verbose_label = "Off" if verbose else "On"
 
@@ -980,9 +1047,9 @@ def resume_interactive(
         cmd.append("--dangerously-skip-permissions")
 
     tty_fd: int | None = None
-    if not os.isatty(0):
+    if os.name == "nt" or not os.isatty(0):
         try:
-            tty_fd = os.open("/dev/tty", os.O_RDONLY)
+            tty_fd = os.open(_keyboard_file(), os.O_RDONLY)
         except OSError:
             tty_fd = None
     try:
