@@ -70,6 +70,11 @@ STORIES_TOOLS_EXTRACT = "Read,Glob,Grep"
 STORIES_TOOLS_RESEARCH = "Read,Glob,Grep,WebSearch,WebFetch"
 IMPLEMENT_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
 REVIEW_TOOLS = "Read,Glob,Grep,Bash"
+RESUME_AFTER_SILENCE = (
+    "You were stopped because you showed no output for too long; a command you were waiting for may have hung. "
+    "Whatever you had started may still be running or may have been stopped with you: look before you start it "
+    "again. Then continue where you left off."
+)
 IDLE_TIMEOUT_ERROR = "timeout: no output"  # how the error of a session that went silent starts
 COMPOUND_TOOLS = "Read,Glob,Grep,Bash"
 ADD_TOOLS = "Read,Glob,Grep"
@@ -315,12 +320,12 @@ def _stdin_from_tty():
 def run_claude(
     prompt: str,
     *,
-    model: str = "sonnet",
+    model: str | None = None,
     allowed_tools: str = "",
     system_prompt: str = "",
     dangerously_skip_permissions: bool = False,
     max_budget_usd: float | None = None,
-    timeout: int = 600,
+    timeout: int | None = 600,
     idle_timeout: int | None = None,
     max_timeout: int | None = None,
     verbose: bool = False,
@@ -331,7 +336,8 @@ def run_claude(
     """Invoke claude -p as a subprocess with streaming output.
 
     Two limits end a session that does not end by itself. ``timeout`` is for
-    the whole session. ``idle_timeout`` is for one silence: the session is
+    the whole session, and None means that the whole has no limit.
+    ``idle_timeout`` is for one silence: the session is
     stopped when it has printed nothing for that long, and every event starts
     the wait again, so it catches a session that hangs however long the whole
     of it may take. A session prints nothing while one of its commands runs,
@@ -351,12 +357,21 @@ def run_claude(
             "claude", "-p", "--resume", resume_session_id,
             "--verbose", "--output-format", "stream-json",
         ]
+        # A resumed session keeps what was said, not what it was started with.
+        if model:
+            cmd.extend(["--model", model])
+        if allowed_tools:
+            cmd.extend(["--allowedTools", allowed_tools])
+        if system_prompt:
+            cmd.extend(["--append-system-prompt", system_prompt])
         if dangerously_skip_permissions:
             cmd.append("--dangerously-skip-permissions")
+        if max_budget_usd is not None:
+            cmd.extend(["--max-budget-usd", str(max_budget_usd)])
     else:
         session_id = session_id or str(uuid.uuid4())
         cmd = [
-            "claude", "-p", "--verbose", "--model", model,
+            "claude", "-p", "--verbose", "--model", model or "sonnet",
             "--output-format", "stream-json", "--session-id", session_id,
         ]
 
@@ -380,7 +395,7 @@ def run_claude(
     # The session can only ask for more time when there is more to give.
     control = None
     env = None
-    if max_timeout and max_timeout > timeout:
+    if max_timeout and timeout and max_timeout > timeout:
         control = session_time.open_control(timeout, max_timeout)
         env = {**os.environ, session_time.ENV: str(control)}
 
@@ -423,7 +438,7 @@ def run_claude(
 
     final_result: dict | None = None
     all_assistant_text: list[str] = []  # accumulate all assistant text blocks
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + timeout if timeout else float("inf")
     last_output = time.monotonic()
     waiting_for: dict[str, float] = {}  # running commands that stated a time of their own -> seconds
     control_seen = _mtime(control)
@@ -467,6 +482,10 @@ def run_claude(
                         return run_claude(
                             "Continue where you left off.",
                             resume_session_id=session_id,
+                            model=model,
+                            allowed_tools=allowed_tools,
+                            system_prompt=system_prompt,
+                            max_budget_usd=max_budget_usd,
                             dangerously_skip_permissions=dangerously_skip_permissions,
                             timeout=timeout,
                             idle_timeout=idle_timeout,
@@ -1099,11 +1118,18 @@ def run_with_retry(
     *,
     max_retries: int = 4,
     verbose: bool = False,
+    resume_after_silence: int = 0,
     **kwargs,
 ) -> ClaudeResult:
-    """Run claude with exponential backoff on rate limits."""
+    """Run claude with exponential backoff on rate limits.
+
+    A session that was stopped because it went silent is started once more
+    from the beginning. With ``resume_after_silence`` the same session is
+    resumed instead, up to that many times, so the work it did is not lost.
+    """
     delays = [30, 60, 120, 240]
     last_result = None
+    resumes = 0
 
     for attempt in range(max_retries + 1):
         result = run_claude(prompt, verbose=verbose, **kwargs)
@@ -1125,12 +1151,25 @@ def run_with_retry(
             return result
 
         if result.error == "timeout" and attempt == 0:
-            original_timeout = kwargs.get("timeout", 600)
+            original_timeout = kwargs.get("timeout") or 600
             kwargs["timeout"] = original_timeout * 2
             if kwargs.get("max_timeout"):  # the ceiling is one for every attempt
                 kwargs["timeout"] = min(kwargs["timeout"], kwargs["max_timeout"])
             kwargs.pop("session_id", None)  # avoid "already in use" on retry
             print(f"  [retry] timeout — retrying with {kwargs['timeout']}s", file=sys.stderr)
+            continue
+
+        if result.error.startswith(IDLE_TIMEOUT_ERROR) and resume_after_silence:
+            if resumes >= resume_after_silence or not result.session_id:
+                break
+            resumes += 1
+            kwargs.pop("session_id", None)
+            kwargs["resume_session_id"] = result.session_id
+            prompt = RESUME_AFTER_SILENCE
+            print(
+                f"  [retry] {result.error} — resuming the session ({resumes}/{resume_after_silence})",
+                file=sys.stderr,
+            )
             continue
 
         if result.error.startswith(IDLE_TIMEOUT_ERROR) and attempt == 0:

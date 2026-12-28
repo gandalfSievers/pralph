@@ -18,6 +18,8 @@ from pralph.loop import (
     DEFAULT_REVIEW_IDLE_TIMEOUT,
     DEFAULT_REVIEW_MAX_TIMEOUT,
     DEFAULT_REVIEW_TIMEOUT,
+    IMPLEMENT_RESUMES,
+    IMPLEMENT_TIMEOUT,
     run_implement_loop,
 )
 from pralph.models import Story, StoryStatus
@@ -369,3 +371,74 @@ def test_retry_after_a_timeout_stays_below_the_ceiling() -> None:
     with patch("pralph.runner.run_claude", side_effect=claude):
         run_with_retry("Review it.", timeout=1800, max_timeout=3000)
     assert seen == [1800, 3000]
+
+
+# ── implementing: only a silence ends it, and the story is picked up again ──
+
+
+class Silent(Claude):
+    """An implementation that goes silent every time, also when it is resumed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.implement_kwargs: dict = {}
+        self.silent = True
+
+    def __call__(self, prompt: str, **kwargs) -> ClaudeResult:
+        if "# Code Review Mode" in prompt or "# Compound Learning" in prompt or not self.silent:
+            return super().__call__(prompt, **kwargs)
+        self.calls.append("implement")
+        self.implement_kwargs = kwargs
+        return ClaudeResult(success=False, error=f"{IDLE_TIMEOUT_ERROR} for 900s", session_id="s-1")
+
+
+def test_implementing_has_no_limit_for_the_whole(state) -> None:
+    (state.state_dir / "config.json").write_text(json.dumps({"implement_idle_timeout": 1200}))
+    claude = Silent()
+    implement(state, claude)
+    assert claude.implement_kwargs["timeout"] is None
+    assert claude.implement_kwargs["idle_timeout"] == 1200
+    assert claude.implement_kwargs["resume_after_silence"] == IMPLEMENT_RESUMES
+
+
+@pytest.mark.parametrize("story_id", ["API-001", None])
+def test_story_whose_session_went_silent_is_picked_up_again(state, story_id) -> None:
+    claude = Silent()
+    ps = implement(state, claude, story_id)
+    assert ps.completion_reason == IMPLEMENT_TIMEOUT
+    assert story_of(state).status == StoryStatus.pending
+    assert claude.calls == ["implement"]  # no review of it, and no other story after it
+    assert story_of(state, "API-002").status == StoryStatus.pending
+
+    claude.silent = False
+    implement(state, claude, story_id)
+    assert story_of(state).status == StoryStatus.implemented
+
+
+def test_silent_session_is_resumed_with_what_it_was_started_with(session, tmp_path, monkeypatch) -> None:
+    commands: list[list[str]] = []
+    popen = subprocess.Popen  # the one of the fixture
+
+    def keeping(cmd, **kwargs):
+        commands.append(cmd)
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr("pralph.runner.subprocess.Popen", keeping)
+    session["args"] = ["1", "hang"]
+    result = run_with_retry(
+        "Build it.", timeout=None, idle_timeout=1, resume_after_silence=2, model="opus",
+        allowed_tools="Bash", system_prompt="rules", project_dir=str(tmp_path), session_id="abc",
+    )
+    assert result.error.startswith(IDLE_TIMEOUT_ERROR)
+    assert len(commands) == 3  # the session and two resumes, then it is given up
+    assert "--session-id" in commands[0] and "--resume" not in commands[0]
+    for cmd in commands[1:]:
+        assert cmd[cmd.index("--resume") + 1] == "abc"
+        assert cmd[cmd.index("--model") + 1] == "opus"
+        assert "--allowedTools" in cmd and "--append-system-prompt" in cmd
+
+
+def test_session_without_a_limit_for_the_whole_ends_by_itself(session, tmp_path) -> None:
+    session["args"] = ["15", "end"]
+    result = run_claude("Build it.", timeout=None, idle_timeout=1, project_dir=str(tmp_path))
+    assert result.success and result.result == "done"

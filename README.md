@@ -74,6 +74,8 @@ Aborting from the ESC menu while a story is being reviewed is not a verdict. The
 
 A session may make a [git worktree](https://git-scm.com/docs/git-worktree) for itself, to build and test in a clean copy. pralph notes the worktrees that appear while its sessions run and removes one after the story, as soon as nothing is lost with it: nothing in it is uncommitted or untracked, and its commits are in the checkout (as they are, or applied or cherry-picked). Build output that git ignores goes with it. A worktree that still holds work stays and is looked at again after every story and by the next run; pralph says once why it kept it. Worktrees that existed before the run, locked ones (`git worktree lock`) and the story worktrees of [a branch per story](#a-branch-per-story-worktrees-pull-requests-merges) are never touched. `"keep_session_worktrees": true` switches this off.
 
+An implementation has no limit for the whole: a story takes as long as it takes. Only a silence ends its session (`implement_idle_timeout`, 900 seconds; a foreground command with a `timeout` of its own may be silent for that long). pralph then resumes the same session, so nothing it did is lost. When it has gone silent three more times, the story is pending again, the run ends with the reason `implement_timeout`, and the next run takes the story up again.
+
 A review has time limits, and they are there to end a reviewer that hangs, not to judge the work (all in [Configuration](#configuration)):
 
 - `review_timeout` for the whole review.
@@ -876,6 +878,7 @@ pralph uses JSON config files for persistent settings. Config is resolved in ord
 | `review_timeout` | `int` | `1800` | Seconds a review may take in all. After a first timeout it is run once more with twice that, at most `review_max_timeout` |
 | `review_max_timeout` | `int` | `3600` | Seconds a review may take when it asks for more time with `pralph more-time`. Not above `review_timeout`: the reviewer cannot ask |
 | `review_idle_timeout` | `int` | `900` | Seconds a review may go without output before it counts as hanging. Every output starts the wait again, and a foreground command that states a longer time of its own gets that |
+| `implement_idle_timeout` | `int` | `900` | Seconds a session that implements a story may go without output. It has no limit for the whole. After a silence the same session is resumed, up to three times; then the story is pending again and the run ends |
 | `merge_poll_interval` | `int` | `300` | Seconds between looks at the open pull requests while waiting |
 | `review_bot` | `object` | — | `{"author": "<login>", "passes_with": "Score: 10/10", "max_rounds": 3, "check": "<check name>"}`: a pull request comment by that login without `passes_with` sends the story back to rework; with `check`, a bot that finished on the last push without a verdict is re-run once |
 | `auto_merge` | `bool` or `object` | off | `true` or `{"min_approvals": 1, "require_bot": <on with a review_bot>, "min_score": 9, "score_pattern": "<regex>", "method": "squash"}` (`squash`, `merge` or `rebase`): merge a clean pull request [once it is approved](#a-branch-per-story-worktrees-pull-requests-merges), and passed or scored high enough by the `review_bot` if one is required |

@@ -45,6 +45,7 @@ from pralph.runner import (
     ADD_TOOLS,
     COMPOUND_TOOLS,
     IDEATE_TOOLS,
+    IDLE_TIMEOUT_ERROR,
     IMPLEMENT_TOOLS,
     JUSTLOOP_TOOLS,
     PLAN_TOOLS,
@@ -77,6 +78,8 @@ FOUNDATION_CATEGORIES = frozenset({
 DEFAULT_REVIEW_TIMEOUT = 1800       # seconds a review may take in all
 DEFAULT_REVIEW_MAX_TIMEOUT = 3600   # seconds a review may take when it asks for more time (pralph more-time)
 DEFAULT_REVIEW_IDLE_TIMEOUT = 900   # seconds a review may be silent: longer than any one command it waits for
+DEFAULT_IMPLEMENT_IDLE_TIMEOUT = 900  # the same for a session that implements a story, which has no other limit
+IMPLEMENT_RESUMES = 3                # times a session that implements a story is resumed after a silence
 _LINE_LIMIT = 120            # a status line: one story, one outcome
 _DETAIL_LIMIT = 300          # something a person has to read to act: an error, a reason, what changed
 _STORED_SUMMARY_LIMIT = 200  # the summary kept on a story
@@ -1373,6 +1376,7 @@ def _run_implement_loop(
         ))
 
         prompt = assemble_implement_prompt(state, story, phase_state=ps, user_prompt=user_prompt)
+        prompt += _implement_time_note(state)
 
         sid = str(uuid.uuid4())
         ps.active_session_id = sid
@@ -1387,7 +1391,7 @@ def _run_implement_loop(
             system_prompt=system_prompt,
             dangerously_skip_permissions=dangerously_skip_permissions,
             max_budget_usd=max_budget_usd,
-            timeout=1800,
+            **implement_limits(state),
             verbose=verbose,
             project_dir=str(workdir),
             session_id=sid,
@@ -1409,6 +1413,13 @@ def _run_implement_loop(
                     impl_status=result.error,
                     cost_usd=result.cost_usd, story_id=story.id,
                     **_token_kwargs(result),
+                )
+            if result.error.startswith(IDLE_TIMEOUT_ERROR):
+                _back_to_pending(state, story, result.error)
+                story_queue.clear()
+                return IterationResult(
+                    iteration=i, phase="implement", mode="implement", success=False,
+                    error=IMPLEMENT_TIMEOUT, impl_status=IMPLEMENT_TIMEOUT, story_id=story.id,
                 )
             state.mark_story_status(
                 story.id, StoryStatus.error, summary=result.error[:_STORED_SUMMARY_LIMIT],
@@ -1492,12 +1503,22 @@ def _run_implement_loop(
         result = run_with_retry(
             "Continue implementing the story.",
             resume_session_id=session_id,
-            timeout=1800,
+            model=model,
+            allowed_tools=tools,
+            system_prompt=system_prompt,
+            max_budget_usd=max_budget_usd,
+            **implement_limits(state),
             project_dir=str(workdir),
             dangerously_skip_permissions=dangerously_skip_permissions,
             verbose=verbose,
         )
 
+        if not result.success and result.error.startswith(IDLE_TIMEOUT_ERROR):
+            _back_to_pending(state, story, result.error)
+            return IterationResult(
+                iteration=ps.current_iteration, phase="implement", mode="resume", success=False,
+                error=IMPLEMENT_TIMEOUT, impl_status=IMPLEMENT_TIMEOUT, story_id=story.id,
+            )
         if not result.success:
             state.mark_story_status(
                 story.id, StoryStatus.error, summary=f"Resume failed: {result.error[:_STORED_SUMMARY_LIMIT]}",
@@ -1759,13 +1780,56 @@ def _stopped(state: StateManager, ps: PhaseState, phase: str, error: str) -> Pha
     ps.completed = True
     ps.completion_reason = _STOPS_THE_LOOP[error]
     state.save_phase_state(ps)
-    why = "aborted by user" if error == "aborted" else "stopped: a review ran out of time, and nothing goes on unreviewed"
+    why = {
+        "aborted": "aborted by user",
+        IMPLEMENT_TIMEOUT: "stopped: a story's session went silent again and again; the next run takes the story up again",
+    }.get(error, "stopped: a review ran out of time, and nothing goes on unreviewed")
     click.echo(click.style(f"\n  Phase '{phase}' {why}", fg='yellow'))
     return ps
 
 
 REVIEW_TIMEOUT = "review_timeout"  # an iteration's error, and why the run ended: a review ran out of time
-_STOPS_THE_LOOP = {"aborted": "user_aborted", REVIEW_TIMEOUT: REVIEW_TIMEOUT}  # error -> completion reason
+IMPLEMENT_TIMEOUT = "implement_timeout"  # the same for an implementation that went silent every time it was resumed
+_STOPS_THE_LOOP = {  # error -> completion reason
+    "aborted": "user_aborted", REVIEW_TIMEOUT: REVIEW_TIMEOUT, IMPLEMENT_TIMEOUT: IMPLEMENT_TIMEOUT,
+}
+
+
+def implement_limits(state: StateManager) -> dict:
+    """What limits a session that implements a story, as arguments for run_with_retry.
+
+    The whole has no limit: a story takes as long as it takes. Only a silence
+    ends a session, and then the same session is resumed with what it did.
+    """
+    return dict(
+        timeout=None,
+        idle_timeout=ship_lib._positive(
+            state.get_config("implement_idle_timeout", None), DEFAULT_IMPLEMENT_IDLE_TIMEOUT),
+        resume_after_silence=IMPLEMENT_RESUMES,
+    )
+
+
+def _implement_time_note(state: StateManager) -> str:
+    minutes = implement_limits(state)["idle_timeout"] // 60
+    return (
+        "\n\n## Time\n\n"
+        f"There is no limit for the whole of this session. It is stopped, and resumed, when it shows no output for "
+        f"{minutes} minutes, because that is how a command that hangs looks. A command in the foreground that "
+        "needs longer must say so with the `timeout` of its Bash call; wait for a longer one in steps that each "
+        "end sooner.\n"
+    )
+
+
+def _back_to_pending(state: StateManager, story: Story, error: str) -> None:
+    """A story whose session went silent every time: nothing is decided about it, so it is picked up again."""
+    state.mark_story_status(
+        story.id, StoryStatus.pending,
+        summary=_clip(f"Stopped ({error}) after {IMPLEMENT_RESUMES} resumes; picked up again", _STORED_SUMMARY_LIMIT),
+    )
+    click.echo(click.style(
+        f"  ⏱ {story.id}: the session went silent again after {IMPLEMENT_RESUMES} resumes ({error})", fg='yellow'))
+    click.echo(click.style(
+        "    the story is pending again; implement_idle_timeout in .pralph/config.json sets the limit", dim=True))
 
 
 def _stop_reason(outcome: str) -> str:
@@ -2206,6 +2270,7 @@ def _implement_single(
         # gets the review feedback in its prompt.
         state.mark_story_status(story.id, StoryStatus.in_progress)
         prompt = assemble_implement_prompt(state, story, user_prompt=user_prompt)
+        prompt += _implement_time_note(state)
         result = run_with_retry(
             prompt,
             model=model,
@@ -2213,7 +2278,7 @@ def _implement_single(
             system_prompt=system_prompt,
             dangerously_skip_permissions=dangerously_skip_permissions,
             max_budget_usd=max_budget_usd,
-            timeout=1800,
+            **implement_limits(state),
             verbose=verbose,
             project_dir=str(workdir),
         )
@@ -2223,6 +2288,9 @@ def _implement_single(
                 state.mark_story_status(story.id, StoryStatus.pending, summary=f"User {result.error}")
                 reason = "user_aborted" if result.error == "aborted" else "user_interrupted"
                 return PhaseState(phase="implement", completed=True, completion_reason=reason)
+            if result.error.startswith(IDLE_TIMEOUT_ERROR):
+                _back_to_pending(state, story, result.error)
+                return PhaseState(phase="implement", completed=True, completion_reason=IMPLEMENT_TIMEOUT)
             state.mark_story_status(
                 story.id, StoryStatus.error, summary=result.error[:_STORED_SUMMARY_LIMIT],
                 error_reason=result.error, error_output=result.result or "",
